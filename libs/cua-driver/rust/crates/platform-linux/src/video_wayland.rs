@@ -15,6 +15,7 @@
 //!   raw frames into the same MP4 artifact. This route needs the
 //!   `portal-capture` feature; builds without it report the limitation.
 
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -246,6 +247,78 @@ impl VideoBackend for GnomeShellVideoBackend {
     }
 }
 
+fn non_empty_env_output(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|value| {
+        !value.is_empty() && value.to_str().is_none_or(|text| !text.trim().is_empty())
+    })
+}
+
+fn select_wf_recorder_output<C, W>(
+    env_override: Option<OsString>,
+    compositor_output: C,
+    wl_output: W,
+) -> Option<OsString>
+where
+    C: FnOnce() -> Option<String>,
+    W: FnOnce() -> Option<String>,
+{
+    if let Some(output) = non_empty_env_output(env_override) {
+        return Some(output);
+    }
+    compositor_output()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| wl_output().filter(|name| !name.trim().is_empty()))
+        .map(OsString::from)
+}
+
+fn resolve_recording_output_for_desktop(
+    env_override: Option<OsString>,
+    desktop: crate::desktop::Desktop,
+) -> Option<OsString> {
+    select_wf_recorder_output(
+        env_override,
+        || match desktop.compositor() {
+            Some(crate::desktop::Compositor::Hyprland) => {
+                crate::wayland::hyprland::preferred_output_name()
+            }
+            Some(crate::desktop::Compositor::Niri) => crate::wayland::niri::preferred_output_name(),
+            Some(crate::desktop::Compositor::Other) => {
+                crate::wayland::sway_ipc::preferred_output_name()
+            }
+            Some(crate::desktop::Compositor::Injected) | None => None,
+        },
+        crate::wayland::preferred_output_name,
+    )
+}
+
+/// Resolve the target output name for `wf-recorder`: explicit
+/// `CUA_WAYLAND_RECORDING_OUTPUT` wins; when unset or empty, auto-select an
+/// enabled output so multi-output compositors do not prompt on stdin and exit.
+fn resolve_recording_output() -> Option<OsString> {
+    if let Some(output) = non_empty_env_output(std::env::var_os("CUA_WAYLAND_RECORDING_OUTPUT")) {
+        return Some(output);
+    }
+    let desktop = crate::desktop::desktop().attested();
+    resolve_recording_output_for_desktop(None, desktop)
+}
+
+fn configure_wf_recorder_command(
+    command: &mut Command,
+    output_path: &Path,
+    output_name: Option<&OsStr>,
+) {
+    command
+        .arg("-f")
+        .arg(output_path)
+        .args(["--no-damage", "-c", "libx264", "-x", "yuv420p"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(output) = output_name {
+        command.arg("-o").arg(output);
+    }
+}
+
 struct WfRecorderVideoBackend {
     child: ManagedChild,
     output_path: PathBuf,
@@ -273,17 +346,9 @@ impl WfRecorderVideoBackend {
         prepare_output_dir(output_path)?;
 
         let started_at = Instant::now();
+        let selected_output = resolve_recording_output();
         let mut command = Command::new("wf-recorder");
-        command
-            .arg("-f")
-            .arg(output_path)
-            .args(["--no-damage", "-c", "libx264", "-x", "yuv420p"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if let Some(output) = std::env::var_os("CUA_WAYLAND_RECORDING_OUTPUT") {
-            command.arg("-o").arg(output);
-        }
+        configure_wf_recorder_command(&mut command, output_path, selected_output.as_deref());
         let mut child = owned_encoder()
             .spawn(&mut command)
             .map_err(|error| anyhow::anyhow!("failed to start wf-recorder: {error}"))?;
@@ -886,6 +951,77 @@ mod tests {
             WaylandVideoRoute::WfRecorder
         );
         assert_eq!(select_route(false, None), WaylandVideoRoute::WfRecorder);
+    }
+
+    #[test]
+    fn explicit_recording_output_override_wins_over_auto_selection() {
+        let selected = select_wf_recorder_output(
+            Some(OsString::from("HDMI-A-1")),
+            || panic!("compositor probe must not run when env override is set"),
+            || panic!("wl_output probe must not run when env override is set"),
+        );
+        assert_eq!(selected, Some(OsString::from("HDMI-A-1")));
+    }
+
+    #[test]
+    fn empty_or_whitespace_recording_output_override_falls_back_to_auto_selection() {
+        for unset_like in [None, Some(OsString::from("")), Some(OsString::from("   "))] {
+            let selected = select_wf_recorder_output(
+                unset_like,
+                || Some("DP-2".to_owned()),
+                || Some("DP-1".to_owned()),
+            );
+            assert_eq!(selected, Some(OsString::from("DP-2")));
+        }
+    }
+
+    #[test]
+    fn auto_selection_falls_back_to_wl_output_when_compositor_ipc_returns_none() {
+        let selected = select_wf_recorder_output(
+            None,
+            || Some("   ".to_owned()),
+            || Some("HEADLESS-1".to_owned()),
+        );
+        assert_eq!(selected, Some(OsString::from("HEADLESS-1")));
+
+        let none = select_wf_recorder_output(None, || None, || None);
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn wf_recorder_command_passes_output_flag_only_when_resolved() {
+        let mut with_output = Command::new("wf-recorder");
+        configure_wf_recorder_command(
+            &mut with_output,
+            Path::new("/tmp/out.mp4"),
+            Some(OsStr::new("DP-1")),
+        );
+        let args: Vec<String> = with_output
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-f",
+                "/tmp/out.mp4",
+                "--no-damage",
+                "-c",
+                "libx264",
+                "-x",
+                "yuv420p",
+                "-o",
+                "DP-1",
+            ]
+        );
+
+        let mut without_output = Command::new("wf-recorder");
+        configure_wf_recorder_command(&mut without_output, Path::new("/tmp/out.mp4"), None);
+        let args: Vec<String> = without_output
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "-o"), "{args:?}");
     }
 
     #[cfg(not(feature = "portal-capture"))]

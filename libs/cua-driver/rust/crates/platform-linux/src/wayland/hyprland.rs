@@ -88,6 +88,8 @@ struct DisplayMonitor {
     /// Name of the output this one mirrors, or `"none"`.
     #[serde(rename = "mirrorOf", default)]
     mirror_of: String,
+    #[serde(default)]
+    focused: bool,
 }
 
 fn powered_by_default() -> bool {
@@ -520,6 +522,30 @@ fn desktop_snapshot_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<Deskt
 /// Current desktop frame spanning every powered output.
 pub fn desktop_frame() -> Result<DesktopFrame> {
     desktop_frame_from_monitors(query("j/monitors")?)
+}
+
+/// Best enabled output name for single-output video recording: the focused
+/// powered monitor, or the first powered monitor in the layout.
+pub fn preferred_output_name() -> Option<String> {
+    let monitors: Vec<DisplayMonitor> = query("j/monitors").ok()?;
+    preferred_output_from_monitors(&monitors)
+}
+
+fn preferred_output_from_monitors(monitors: &[DisplayMonitor]) -> Option<String> {
+    let in_layout: Vec<&DisplayMonitor> = monitors
+        .iter()
+        .filter(|m| m.in_layout() && !m.name.trim().is_empty())
+        .collect();
+    let powered: Vec<&DisplayMonitor> = if in_layout.iter().any(|m| m.dpms_status) {
+        in_layout.into_iter().filter(|m| m.dpms_status).collect()
+    } else {
+        in_layout
+    };
+    powered
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| powered.first())
+        .map(|m| m.name.clone())
 }
 
 fn desktop_frame_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopFrame> {
@@ -1989,5 +2015,36 @@ mod tests {
         // not hide windows on a special workspace.
         let with_id: Vec<Monitor> = serde_json::from_str(MONITORS_WITH_SPECIAL_ID).unwrap();
         assert_eq!(active_workspaces(with_id), HashSet::from([1, -99]));
+    }
+
+    #[test]
+    fn preferred_output_selects_focused_powered_output_and_skips_disabled_or_mirrors() {
+        let mut disabled = monitor_at("DP-1", 0, 0);
+        disabled.disabled = true;
+        disabled.focused = true;
+
+        let mut mirror = monitor_at("HDMI-A-1", 0, 0);
+        mirror.mirror_of = "DP-2".to_owned();
+        mirror.focused = true;
+
+        let mut standby = monitor_at("DP-2", 0, 0);
+        standby.dpms_status = false;
+        standby.focused = true;
+
+        let primary = monitor_at("DP-3", 1920, 0);
+        let mut focused = monitor_at("eDP-1", 3840, 0);
+        focused.focused = true;
+
+        assert_eq!(
+            preferred_output_from_monitors(&[disabled, mirror, standby, primary, focused]),
+            Some("eDP-1".to_owned())
+        );
+
+        let first = monitor_at("DP-2", 0, 0);
+        let second = monitor_at("DP-3", 1920, 0);
+        assert_eq!(
+            preferred_output_from_monitors(&[first, second]),
+            Some("DP-2".to_owned())
+        );
     }
 }

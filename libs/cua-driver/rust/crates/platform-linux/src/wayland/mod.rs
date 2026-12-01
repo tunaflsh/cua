@@ -4803,6 +4803,198 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ExtProbeState {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AdvertisedOutput {
+    name: Option<String>,
+    has_current_mode: bool,
+    has_mode: bool,
+}
+
+#[derive(Default)]
+struct OutputProbeItem {
+    name: Option<String>,
+    xdg_name: Option<String>,
+    has_current_mode: bool,
+    has_mode: bool,
+}
+
+#[derive(Default)]
+struct OutputProbeState {
+    xdg_output_manager: Option<
+        wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    >,
+    outputs: Vec<(
+        WlOutput,
+        Option<wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1>,
+        OutputProbeItem,
+    )>,
+}
+
+wayland_client::delegate_dispatch!(OutputProbeState: [WlCallback: Answered] => Answered);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for OutputProbeState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_output" => {
+                let index = state.outputs.len();
+                let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, index);
+                state
+                    .outputs
+                    .push((output, None, OutputProbeItem::default()));
+            }
+            "zxdg_output_manager_v1" => {
+                state.xdg_output_manager =
+                    Some(registry.bind::<ZxdgOutputManagerV1, _, _>(name, version.min(3), qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlOutput, usize> for OutputProbeState {
+    fn event(
+        state: &mut Self,
+        _: &WlOutput,
+        event: wl_output::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some((_, _, item)) = state.outputs.get_mut(*index) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Name { name } => {
+                item.name = Some(name);
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } if width > 0 && height > 0 => {
+                item.has_mode = true;
+                if matches!(
+                    flags,
+                    WEnum::Value(f) if f.contains(wl_output::Mode::Current)
+                ) {
+                    item.has_current_mode = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl
+    Dispatch<
+        wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1,
+        (),
+    > for OutputProbeState
+{
+    fn event(
+        _: &mut Self,
+        _: &wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1,
+        _: <wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1, usize>
+    for OutputProbeState
+{
+    fn event(
+        state: &mut Self,
+        _: &wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
+        event: wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
+        let Some((_, _, item)) = state.outputs.get_mut(*index) else {
+            return;
+        };
+        if let zxdg_output_v1::Event::Name { name } = event {
+            item.xdg_name = Some(name);
+        }
+    }
+}
+
+fn select_advertised_output(outputs: &[AdvertisedOutput]) -> Option<String> {
+    let valid_name = |output: &&AdvertisedOutput| {
+        output
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
+    outputs
+        .iter()
+        .filter(|output| output.has_current_mode)
+        .find_map(|output| valid_name(&output))
+        .or_else(|| {
+            outputs
+                .iter()
+                .filter(|output| output.has_mode)
+                .find_map(|output| valid_name(&output))
+        })
+        .or_else(|| outputs.iter().find_map(|output| valid_name(&output)))
+}
+
+/// Probe the Wayland registry for advertised `wl_output`s and return the first
+/// enabled output's `wl_output` v4 (or `xdg_output`) name, if available.
+pub fn preferred_output_name() -> Option<String> {
+    let niri = niri::is_session();
+    let conn = wayland_connection(niri).ok()?;
+    let mut queue = conn.new_event_queue::<OutputProbeState>();
+    let qh = queue.handle();
+    conn.display().get_registry(&qh, ());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut state = OutputProbeState::default();
+    bounded_roundtrip(&conn, &mut queue, &mut state, deadline).ok()?;
+    if let Some(mgr) = state.xdg_output_manager.as_ref() {
+        for (index, (wl_output, xdg_slot, _)) in state.outputs.iter_mut().enumerate() {
+            if wl_output.version() < 4 && xdg_slot.is_none() {
+                *xdg_slot = Some(mgr.get_xdg_output(wl_output, &qh, index));
+            }
+        }
+    }
+    bounded_roundtrip(&conn, &mut queue, &mut state, deadline).ok()?;
+
+    let advertised: Vec<AdvertisedOutput> = state
+        .outputs
+        .into_iter()
+        .map(|(_, _, item)| AdvertisedOutput {
+            name: item.name.or(item.xdg_name),
+            has_current_mode: item.has_current_mode,
+            has_mode: item.has_mode,
+        })
+        .collect();
+    select_advertised_output(&advertised)
+}
+
 // Suppress dead-code warning for the unused BTN_LEFT alias kept for backward
 // compatibility with earlier slice constants.
 #[allow(dead_code)]
@@ -5953,5 +6145,45 @@ mod tests {
         assert!(parse_inject_geometry("geometry -26 -23 0 0 -560 757").is_err());
         assert!(parse_inject_geometry("err target-not-found").is_err());
         assert!(parse_inject_geometry("ok").is_err());
+    }
+
+    #[test]
+    fn select_advertised_output_prefers_current_mode_and_non_empty_names() {
+        assert_eq!(
+            select_advertised_output(&[
+                AdvertisedOutput {
+                    name: Some("   ".to_owned()),
+                    has_current_mode: true,
+                    has_mode: true,
+                },
+                AdvertisedOutput {
+                    name: Some("DP-1".to_owned()),
+                    has_current_mode: false,
+                    has_mode: true,
+                },
+                AdvertisedOutput {
+                    name: Some("DP-2".to_owned()),
+                    has_current_mode: true,
+                    has_mode: true,
+                },
+            ]),
+            Some("DP-2".to_owned())
+        );
+
+        assert_eq!(
+            select_advertised_output(&[
+                AdvertisedOutput {
+                    name: None,
+                    has_current_mode: true,
+                    has_mode: true,
+                },
+                AdvertisedOutput {
+                    name: Some("HEADLESS-1".to_owned()),
+                    has_current_mode: false,
+                    has_mode: false,
+                },
+            ]),
+            Some("HEADLESS-1".to_owned())
+        );
     }
 }
