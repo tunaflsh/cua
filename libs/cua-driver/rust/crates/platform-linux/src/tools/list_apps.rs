@@ -58,134 +58,7 @@ impl Tool for ListAppsTool {
             let procs = crate::proc_fs::list_processes();
             let installed = crate::installed_apps::list_installed_apps();
             let windows = crate::wayland::list_windows_dispatch(None);
-
-            // An app whose launcher is not its process (`libreoffice --calc`
-            // runs `soffice.bin`, `google-chrome` runs `chrome`, `gnome-terminal`
-            // hands off to `gnome-terminal-server`) never matches by
-            // basename. Its top-level windows still carry its WM_CLASS, so
-            // owning one is what makes it running.
-            let by_window: std::collections::HashMap<usize, u32> = installed
-                .iter()
-                .enumerate()
-                .filter_map(|(i, app)| {
-                    windows
-                        .iter()
-                        .find(|w| w.pid.is_some() && app.owns_window_class(&w.app_name))
-                        .and_then(|w| w.pid)
-                        .map(|pid| (i, pid))
-                })
-                .collect();
-
-            // Match running processes to installed apps by executable
-            // basename (Exec=firefox %u → "firefox"; cmdline /usr/bin/firefox
-            // → "firefox"). Many distros register multiple .desktop entries
-            // sharing the same basename (e.g. several `firefox` profiles, a
-            // `code` and a `code-insiders` both shelling `code`), so the
-            // bucket is `Vec<usize>` — we pick a winner per running process
-            // via `disambiguate_installed_match` instead of overwriting.
-            let mut by_exe: std::collections::HashMap<String, Vec<usize>> =
-                std::collections::HashMap::new();
-            for (i, app) in installed.iter().enumerate() {
-                let basename = exec_basename(&app.launch_path);
-                if !basename.is_empty() {
-                    by_exe.entry(basename).or_default().push(i);
-                }
-            }
-
-            let mut consumed: std::collections::HashSet<usize> = std::collections::HashSet::new();
-            let mut out = Vec::new();
-            for p in &procs {
-                let key_source = if !p.cmdline.is_empty() {
-                    &p.cmdline
-                } else {
-                    &p.name
-                };
-                let basename = exec_basename(key_source);
-                if basename.is_empty() {
-                    continue;
-                }
-                let candidates = by_exe.get(&basename).map(|v| v.as_slice()).unwrap_or(&[]);
-                let merged = disambiguate_installed_match(candidates, &installed, key_source)
-                    .or_else(|| {
-                        by_window
-                            .iter()
-                            .filter(|(_, pid)| **pid == p.pid)
-                            .map(|(idx, _)| *idx)
-                            .min()
-                    });
-                if let Some(idx) = merged {
-                    consumed.insert(idx);
-                }
-                let (name, bundle_id, launch_path, kind, last_used) = match merged {
-                    Some(idx) => {
-                        let a = &installed[idx];
-                        (
-                            a.name.clone(),
-                            Some(a.bundle_id.clone()),
-                            Some(a.launch_path.clone()),
-                            Some("desktop".to_owned()),
-                            a.last_used.clone(),
-                        )
-                    }
-                    None => (
-                        if !p.name.is_empty() {
-                            p.name.clone()
-                        } else {
-                            basename.clone()
-                        },
-                        None,
-                        None,
-                        None,
-                        None,
-                    ),
-                };
-                let owned: Vec<Value> = windows
-                    .iter()
-                    .filter(|w| w.pid == Some(p.pid))
-                    .filter(|w| {
-                        merged.is_none_or(|idx| installed[idx].owns_window_class(&w.app_name))
-                    })
-                    .map(window_record_json)
-                    .collect();
-                out.push(json!({
-                    "pid":         p.pid,
-                    "bundle_id":   bundle_id,
-                    "name":        name,
-                    "running":     true,
-                    "active":      false,
-                    "kind":        kind,
-                    "launch_path": launch_path,
-                    "last_used":   last_used,
-                    "windows":     owned,
-                }));
-            }
-            for (i, app) in installed.iter().enumerate() {
-                if consumed.contains(&i) {
-                    continue;
-                }
-                // One process can own windows of several entries (a single
-                // `soffice.bin` showing Calc and Writer): each entry with a
-                // window is running under its own id.
-                let window_pid = by_window.get(&i).copied();
-                let owned: Vec<Value> = windows
-                    .iter()
-                    .filter(|w| w.pid.is_some() && w.pid == window_pid)
-                    .filter(|w| app.owns_window_class(&w.app_name))
-                    .map(window_record_json)
-                    .collect();
-                out.push(json!({
-                    "pid":         window_pid.unwrap_or(0),
-                    "bundle_id":   app.bundle_id.clone(),
-                    "name":        app.name.clone(),
-                    "running":     window_pid.is_some(),
-                    "active":      false,
-                    "kind":        "desktop",
-                    "launch_path": app.launch_path.clone(),
-                    "last_used":   app.last_used.clone(),
-                    "windows":     owned,
-                }));
-            }
-            out
+            build_app_entries(&procs, &installed, &windows)
         })
         .await
         .unwrap_or_default();
@@ -261,4 +134,195 @@ fn disambiguate_installed_match(
                 .cmp(installed[b].last_used.as_deref().unwrap_or(""))
         })
         .or_else(|| candidates.first().copied())
+}
+
+fn build_app_entries(
+    procs: &[crate::proc_fs::ProcessInfo],
+    installed: &[crate::installed_apps::InstalledApp],
+    windows: &[crate::x11::WindowInfo],
+) -> Vec<Value> {
+    // An app whose launcher is not its process (`libreoffice --calc`
+    // runs `soffice.bin`, `google-chrome` runs `chrome`, `gnome-terminal`
+    // hands off to `gnome-terminal-server`) never matches by
+    // basename. Its top-level windows still carry its WM_CLASS, so
+    // owning one is what makes it running.
+    let by_window: std::collections::HashMap<usize, u32> = installed
+        .iter()
+        .enumerate()
+        .filter_map(|(i, app)| {
+            windows
+                .iter()
+                .find(|w| w.pid.is_some() && app.owns_window_class(&w.app_name))
+                .and_then(|w| w.pid)
+                .map(|pid| (i, pid))
+        })
+        .collect();
+
+    // Match running processes to installed apps by executable
+    // basename (Exec=firefox %u → "firefox"; cmdline /usr/bin/firefox
+    // → "firefox"). Many distros register multiple .desktop entries
+    // sharing the same basename (e.g. several `firefox` profiles, a
+    // `code` and a `code-insiders` both shelling `code`), so the
+    // bucket is `Vec<usize>` — we pick a winner per running process
+    // via `disambiguate_installed_match` instead of overwriting.
+    let mut by_exe: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, app) in installed.iter().enumerate() {
+        let basename = exec_basename(&app.launch_path);
+        if !basename.is_empty() {
+            by_exe.entry(basename).or_default().push(i);
+        }
+    }
+
+    let mut consumed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in procs {
+        let key_source = if !p.cmdline.is_empty() {
+            &p.cmdline
+        } else {
+            &p.name
+        };
+        let basename = exec_basename(key_source);
+        if basename.is_empty() {
+            continue;
+        }
+        let candidates = by_exe.get(&basename).map(|v| v.as_slice()).unwrap_or(&[]);
+        let merged =
+            disambiguate_installed_match(candidates, installed, key_source).or_else(|| {
+                by_window
+                    .iter()
+                    .filter(|(_, pid)| **pid == p.pid)
+                    .map(|(idx, _)| *idx)
+                    .min()
+            });
+        if let Some(idx) = merged {
+            consumed.insert(idx);
+        }
+        let (name, bundle_id, launch_path, kind, last_used) = match merged {
+            Some(idx) => {
+                let a = &installed[idx];
+                (
+                    a.name.clone(),
+                    Some(a.bundle_id.clone()),
+                    Some(a.launch_path.clone()),
+                    Some("desktop".to_owned()),
+                    a.last_used.clone(),
+                )
+            }
+            None => (
+                if !p.name.is_empty() {
+                    p.name.clone()
+                } else {
+                    basename.clone()
+                },
+                None,
+                None,
+                None,
+                None,
+            ),
+        };
+        let owned: Vec<Value> = windows
+            .iter()
+            .filter(|w| w.pid == Some(p.pid))
+            .filter(|w| merged.is_none_or(|idx| installed[idx].owns_window_class(&w.app_name)))
+            .map(window_record_json)
+            .collect();
+        out.push(json!({
+            "pid":         p.pid,
+            "bundle_id":   bundle_id,
+            "name":        name,
+            "running":     true,
+            "active":      false,
+            "kind":        kind,
+            "launch_path": launch_path,
+            "last_used":   last_used,
+            "windows":     owned,
+        }));
+    }
+    for (i, app) in installed.iter().enumerate() {
+        if consumed.contains(&i) {
+            continue;
+        }
+        // One process can own windows of several entries (a single
+        // `soffice.bin` showing Calc and Writer): each entry with a
+        // window is running under its own id.
+        let window_pid = by_window.get(&i).copied();
+        let owned: Vec<Value> = windows
+            .iter()
+            .filter(|w| w.pid.is_some() && w.pid == window_pid)
+            .filter(|w| app.owns_window_class(&w.app_name))
+            .map(window_record_json)
+            .collect();
+        out.push(json!({
+            "pid":         window_pid.unwrap_or(0),
+            "bundle_id":   app.bundle_id.clone(),
+            "name":        app.name.clone(),
+            "running":     window_pid.is_some(),
+            "active":      false,
+            "kind":        "desktop",
+            "launch_path": app.launch_path.clone(),
+            "last_used":   app.last_used.clone(),
+            "windows":     owned,
+        }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_app_entries;
+    use crate::installed_apps::InstalledApp;
+
+    #[test]
+    fn list_apps_excludes_kernel_threads_and_keeps_empty_cmdline_userspace_apps() {
+        let dir = tempfile::tempdir().expect("temp proc");
+        let write_proc = |pid: u32, status: &str, stat: Option<&str>, cmdline: &[u8]| {
+            let pdir = dir.path().join(pid.to_string());
+            std::fs::create_dir_all(&pdir).expect("mkdir pid");
+            std::fs::write(pdir.join("status"), status).expect("write status");
+            if let Some(stat) = stat {
+                std::fs::write(pdir.join("stat"), stat).expect("write stat");
+            }
+            std::fs::write(pdir.join("cmdline"), cmdline).expect("write cmdline");
+        };
+
+        write_proc(
+            2,
+            "Name:\tkthreadd\nState:\tS (sleeping)\nPid:\t2\nPPid:\t0\nKthread:\t1\n",
+            None,
+            b"",
+        );
+        write_proc(
+            15,
+            "Name:\tkworker/0:1\nState:\tI (idle)\nPid:\t15\nPPid:\t2\n",
+            Some("15 (kworker/0:1) I 2 0 0 0 -1 2129984 0"),
+            b"",
+        );
+        write_proc(
+            101,
+            "Name:\tfirefox\nState:\tS (sleeping)\nPid:\t101\nPPid:\t1\nKthread:\t0\n",
+            None,
+            b"/usr/bin/firefox\0",
+        );
+        write_proc(
+            102,
+            "Name:\tuser-daemon\nState:\tS (sleeping)\nPid:\t102\nPPid:\t1\nKthread:\t0\n",
+            None,
+            b"",
+        );
+
+        let procs = crate::proc_fs::list_processes_in(dir.path());
+        let installed = vec![InstalledApp {
+            name: "Firefox".into(),
+            bundle_id: "firefox".into(),
+            launch_path: "/usr/bin/firefox".into(),
+            last_used: None,
+            startup_wm_class: None,
+        }];
+        let apps = build_app_entries(&procs, &installed, &[]);
+
+        let names: Vec<&str> = apps.iter().filter_map(|a| a["name"].as_str()).collect();
+        assert_eq!(names, vec!["Firefox", "user-daemon"]);
+        assert!(apps.iter().all(|a| a["running"] == true));
+    }
 }
