@@ -108,6 +108,67 @@ fn hyprland_is_only_owned_window(
     hyprland_identity_matches(pid, window_id, owner, address) && owned.next().is_none()
 }
 
+fn niri_native_window(
+    pid: i64,
+    pid_u32: u32,
+    window_id: u64,
+    window: crate::wayland::niri::Window,
+) -> Result<NativeWindowInfo, BrowserRefusal> {
+    if window.id != window_id || window.pid != Some(pid_u32) {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            format!("niri window {window_id} is not owned by pid {pid}"),
+        ));
+    }
+    let (bounds, geometry_exact, detail) = match window.placement {
+        Ok(placed) => (
+            Rect::new(
+                f64::from(placed.rect.x),
+                f64::from(placed.rect.y),
+                f64::from(placed.rect.width),
+                f64::from(placed.rect.height),
+            ),
+            true,
+            "authenticated niri IPC pid, window id, and placed layout rect",
+        ),
+        Err(_) => {
+            let (width, height) = window.size.unwrap_or((0, 0));
+            (
+                Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+                false,
+                "authenticated niri IPC pid and window id; window is off-view so layout rect is unavailable",
+            )
+        }
+    };
+    Ok(NativeWindowInfo {
+        pid,
+        window_id,
+        title: window.title,
+        bounds,
+        geometry_exact,
+        ownership: NativeOwnershipProof {
+            method: NativeOwnershipMethod::WindowServerOwner,
+            owner_pid: pid,
+            detail: Some(detail.to_owned()),
+        },
+    })
+}
+
+fn niri_is_only_owned_window(
+    pid: u32,
+    window_id: u64,
+    windows: &[crate::wayland::niri::Window],
+) -> bool {
+    if pid == 0 || window_id == 0 {
+        return false;
+    }
+    let mut owned = windows.iter().filter(|window| window.pid == Some(pid));
+    let Some(first) = owned.next() else {
+        return false;
+    };
+    first.id == window_id && owned.next().is_none()
+}
+
 fn run_existing_profile_cleanup<T: Send + 'static>(
     cleanup: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BrowserRefusal> {
@@ -761,6 +822,25 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     },
                 });
             }
+            if crate::wayland::niri::is_session() {
+                let window = tokio::task::spawn_blocking(move || {
+                    crate::wayland::niri::window_for_id(window_id)
+                })
+                .await
+                .map_err(|error| {
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        format!("niri window lookup failed: {error}"),
+                    )
+                })?
+                .map_err(|error| {
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        format!("niri could not attest browser window {window_id}: {error:#}"),
+                    )
+                })?;
+                return niri_native_window(pid, pid_u32, window_id, window);
+            }
             if let Some(window) = crate::wayland::sway_ipc::window_for_id(window_id) {
                 if window.pid != pid_u32 {
                     return Err(BrowserRefusal::new(
@@ -888,6 +968,27 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     windows
                         .into_iter()
                         .map(|window| (window.pid, window.address)),
+                )));
+            }
+            if crate::wayland::niri::is_session() {
+                let windows = tokio::task::spawn_blocking(crate::wayland::niri::list_windows)
+                    .await
+                    .map_err(|error| {
+                        BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            format!("niri window enumeration failed: {error}"),
+                        )
+                    })?
+                    .map_err(|error| {
+                        BrowserRefusal::new(
+                            BrowserRefusalCode::BrowserRouteUnavailable,
+                            format!("niri could not attest browser window cardinality: {error:#}"),
+                        )
+                    })?;
+                // Count every window owned by the PID across all workspaces
+                // and outputs; off-view windows still refute uniqueness.
+                return Ok(Some(niri_is_only_owned_window(
+                    pid_u32, window_id, &windows,
                 )));
             }
             let Some(windows) = crate::wayland::sway_ipc::list_windows() else {
@@ -1507,6 +1608,114 @@ mod tests {
         }
         assert!(!hyprland_is_only_owned_window(0, address, [(0, address)]));
         assert!(!hyprland_is_only_owned_window(42, 0, [(42, 0)]));
+    }
+
+    fn niri_window(id: u64, pid: Option<u32>, placed: bool) -> crate::wayland::niri::Window {
+        use crate::wayland::niri::{Placed, Rect as NiriRect, Unplaced, Window};
+
+        Window {
+            id,
+            pid,
+            title: "about:blank - Chromium".to_owned(),
+            app_id: "chromium".to_owned(),
+            workspace: Some(1),
+            focused: true,
+            focus_rank: 1,
+            on_screen: placed,
+            size: Some((1019, 1146)),
+            placement: if placed {
+                Ok(Placed {
+                    rect: NiriRect {
+                        x: 2466,
+                        y: 3,
+                        width: 1019,
+                        height: 1146,
+                    },
+                    origin: (2466.0, 3.0),
+                    output: "DP-2".to_owned(),
+                    area: NiriRect {
+                        x: 1920,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                    },
+                    others: Vec::new(),
+                })
+            } else {
+                Err(Unplaced::NoViewPosition)
+            },
+        }
+    }
+
+    #[test]
+    fn niri_browser_identity_and_geometry_follow_placed_window() {
+        let placed = niri_native_window(42, 42, 32, niri_window(32, Some(42), true))
+            .expect("placed niri window");
+        assert!(placed.geometry_exact);
+        assert_eq!(placed.bounds, Rect::new(2466.0, 3.0, 1019.0, 1146.0));
+        assert_eq!(
+            placed.ownership.method,
+            NativeOwnershipMethod::WindowServerOwner
+        );
+        assert_eq!(placed.ownership.owner_pid, 42);
+
+        let off_view = niri_native_window(42, 42, 32, niri_window(32, Some(42), false))
+            .expect("off-view niri window");
+        assert!(!off_view.geometry_exact);
+        assert_eq!(off_view.bounds, Rect::new(0.0, 0.0, 1019.0, 1146.0));
+        assert_eq!(
+            off_view.ownership.method,
+            NativeOwnershipMethod::WindowServerOwner
+        );
+
+        for bad in [
+            niri_window(32, Some(43), true),
+            niri_window(32, None, true),
+            niri_window(33, Some(42), true),
+        ] {
+            let err = niri_native_window(42, 42, 32, bad).unwrap_err();
+            assert_eq!(err.code, BrowserRefusalCode::BrowserWrongTargetRefused);
+        }
+    }
+
+    #[test]
+    fn niri_browser_cardinality_requires_one_exact_owned_window() {
+        assert!(niri_is_only_owned_window(
+            42,
+            32,
+            &[niri_window(32, Some(42), true)]
+        ));
+        assert!(niri_is_only_owned_window(
+            42,
+            32,
+            &[
+                niri_window(10, Some(7), true),
+                niri_window(32, Some(42), false),
+                niri_window(11, None, true),
+            ]
+        ));
+        for windows in [
+            vec![],
+            vec![niri_window(32, Some(7), true)],
+            vec![niri_window(32, None, true)],
+            vec![niri_window(33, Some(42), true)],
+            vec![
+                niri_window(32, Some(42), true),
+                niri_window(33, Some(42), false),
+            ],
+        ] {
+            assert!(!niri_is_only_owned_window(42, 32, &windows));
+        }
+        assert!(!niri_is_only_owned_window(
+            0,
+            32,
+            &[niri_window(32, Some(0), true)]
+        ));
+        assert!(!niri_is_only_owned_window(
+            42,
+            0,
+            &[niri_window(0, Some(42), true)]
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
