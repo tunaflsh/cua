@@ -347,8 +347,12 @@ pub fn format_state_summary(state: &serde_json::Value) -> String {
     let phase = state["visual_state"]["phase"].as_str().unwrap_or("unknown");
     let style = state["motion"]["style"].as_str().unwrap_or("unknown");
     let timing = state["motion"]["timing"].as_str().unwrap_or("unknown");
+    let badge = state["badge"]["show_session_label"]
+        .as_bool()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".into());
     format!(
-        "Agent cursor state for session '{session}': enabled={enabled} position={position} theme={theme} phase={phase} style={style} timing={timing}."
+        "Agent cursor state for session '{session}': enabled={enabled} position={position} theme={theme} phase={phase} style={style} timing={timing} badge={badge}."
     )
 }
 
@@ -523,18 +527,19 @@ mod tests {
     }
 
     #[test]
-    fn state_summary_surfaces_position_theme_phase_and_motion() {
+    fn state_summary_surfaces_position_theme_phase_motion_and_badge() {
         let unmoved = serde_json::json!({
             "session": "alpha",
             "enabled": true,
             "position": null,
             "theme": { "id": "cua.default" },
-            "visual_state": { "phase": "idle" },
+            "visual_state": { "phase": "loop" },
             "motion": { "style": "signature_arc", "timing": "steady" },
+            "badge": { "show_session_label": true },
         });
         assert_eq!(
             format_state_summary(&unmoved),
-            "Agent cursor state for session 'alpha': enabled=true position=null theme=cua.default phase=idle style=signature_arc timing=steady."
+            "Agent cursor state for session 'alpha': enabled=true position=null theme=cua.default phase=loop style=signature_arc timing=steady badge=true."
         );
 
         let moved = serde_json::json!({
@@ -544,10 +549,11 @@ mod tests {
             "theme": { "id": "cua.midnight" },
             "visual_state": { "phase": "gliding" },
             "motion": { "style": "magnetic", "timing": "fitts" },
+            "badge": { "show_session_label": false },
         });
         assert_eq!(
             format_state_summary(&moved),
-            "Agent cursor state for session 'beta': enabled=false position=(120.5, 240) theme=cua.midnight phase=gliding style=magnetic timing=fitts."
+            "Agent cursor state for session 'beta': enabled=false position=(120.5, 240) theme=cua.midnight phase=gliding style=magnetic timing=fitts badge=false."
         );
     }
 }

@@ -306,5 +306,6 @@ mod tests {
         assert!(text.contains("phase="), "{text}");
         assert!(text.contains("style="), "{text}");
         assert!(text.contains("timing="), "{text}");
+        assert!(text.contains("badge="), "{text}");
     }
 }

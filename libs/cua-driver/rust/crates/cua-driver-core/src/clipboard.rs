@@ -99,16 +99,31 @@ impl Tool for ClipboardReadTool {
             privacy_sensitive: true,
             content_redacted_from_telemetry: true,
         };
-        ToolResult::text(format!(
-            "Clipboard read succeeded ({} available type(s); text {}).",
-            output.types.len(),
-            if input.include_text {
-                "requested"
-            } else {
-                "omitted"
-            }
-        ))
-        .with_structured(serde_json::to_value(output).expect("clipboard output serializes"))
+        ToolResult::text(format_clipboard_read_summary(&output, input.include_text))
+            .with_structured(serde_json::to_value(output).expect("clipboard output serializes"))
+    }
+}
+
+fn format_clipboard_read_summary(output: &ClipboardReadOutput, include_text: bool) -> String {
+    let types_label = if output.types.is_empty() {
+        "none".to_owned()
+    } else {
+        output.types.join(", ")
+    };
+    let count = output.types.len();
+    if !include_text {
+        return format!(
+            "Clipboard read succeeded ({count} available type(s): {types_label}; text omitted)."
+        );
+    }
+    match output.text.as_deref() {
+        Some(text) => format!(
+            "Clipboard read succeeded ({count} available type(s): {types_label}; text={chars} chars):\n{text}",
+            chars = text.chars().count()
+        ),
+        None => format!(
+            "Clipboard read succeeded ({count} available type(s): {types_label}; text=null)."
+        ),
     }
 }
 
@@ -261,13 +276,85 @@ mod tests {
             serde_json::json!(["text/plain"])
         );
 
+        let omitted = ClipboardReadTool {
+            backend: backend.clone(),
+        }
+        .invoke(serde_json::json!({}))
+        .await;
+        assert_ne!(omitted.is_error, Some(true));
+        let crate::protocol::Content::Text {
+            text: omitted_summary,
+            ..
+        } = &omitted.content[0]
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(
+            omitted_summary,
+            "Clipboard read succeeded (1 available type(s): text/plain; text omitted)."
+        );
+        assert!(!omitted_summary.contains("private value"));
+
         let read = ClipboardReadTool { backend }
             .invoke(serde_json::json!({"include_text": true}))
             .await;
+        let crate::protocol::Content::Text {
+            text: read_summary, ..
+        } = &read.content[0]
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(
+            read_summary,
+            "Clipboard read succeeded (1 available type(s): text/plain; text=13 chars):\nprivate value"
+        );
         let output = read.structured_content.unwrap();
         assert_eq!(output["text"], "private value");
         assert_eq!(output["privacy_sensitive"], true);
         assert_eq!(output["content_redacted_from_telemetry"], true);
+    }
+
+    #[tokio::test]
+    async fn read_surfaces_mime_types_and_null_or_empty_text() {
+        let empty = ClipboardReadTool {
+            backend: Arc::new(FakeClipboard::default()),
+        }
+        .invoke(serde_json::json!({"include_text": true}))
+        .await;
+        assert_ne!(empty.is_error, Some(true));
+        let crate::protocol::Content::Text {
+            text: empty_summary,
+            ..
+        } = &empty.content[0]
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(
+            empty_summary,
+            "Clipboard read succeeded (0 available type(s): none; text=null)."
+        );
+
+        let backend: Arc<dyn ClipboardBackend> = Arc::new(FakeClipboard::default());
+        let write = ClipboardWriteTool {
+            backend: backend.clone(),
+        }
+        .invoke(serde_json::json!({"image_path": "/tmp/example.png"}))
+        .await;
+        assert_ne!(write.is_error, Some(true));
+        let image_read = ClipboardReadTool { backend }
+            .invoke(serde_json::json!({"include_text": true}))
+            .await;
+        let crate::protocol::Content::Text {
+            text: image_summary,
+            ..
+        } = &image_read.content[0]
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(
+            image_summary,
+            "Clipboard read succeeded (1 available type(s): image/png; text=null)."
+        );
     }
 
     #[tokio::test]

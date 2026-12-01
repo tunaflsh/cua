@@ -939,17 +939,18 @@ impl Tool for BrowserPrepareTool {
         match self.engine.prepare_browser(request).await {
             Ok(outcome) => {
                 let prepared = outcome.endpoint.is_some();
+                let resolved_pid = outcome
+                    .prepared_pid
+                    .or_else(|| outcome.endpoint.as_ref().map(|e| e.ownership.owner_pid))
+                    .or(pid);
                 let lifecycle = profile_mode
                     .filter(|_| outcome.action == PrepareAction::LaunchedIsolatedBrowser)
                     .and_then(|mode| isolated_session_lifecycle(&session, &owner_transport, mode));
-                let text = format!(
-                    "browser_prepare: {} — {}",
-                    if prepared {
-                        "endpoint available"
-                    } else {
-                        "no endpoint"
-                    },
-                    outcome.message
+                let text = format_browser_prepare_summary(
+                    prepared,
+                    &outcome.message,
+                    resolved_pid,
+                    args.opt_u64("window_id"),
                 );
                 let mut structured = json!({
                     "status": "ok",
@@ -994,6 +995,30 @@ impl Tool for BrowserPrepareTool {
 /// `browser_prepare` is optional: the page's accessibility tree is a working
 /// background route, so the refusal leads with it.
 const BROWSER_PREPARE_BACKGROUND_SUGGESTION: &str = "Not blocked: use get_window_state on this window and act through the accessibility tree (set_value, click by element token). If the first read shows only browser chrome and no AXWebArea, read the window again after a moment. Use delivery_mode:\"foreground\" only if that fails and nobody is using the screen.";
+
+fn format_browser_prepare_summary(
+    prepared: bool,
+    message: &str,
+    pid: Option<i64>,
+    window_id: Option<u64>,
+) -> String {
+    let mut summary = format!(
+        "browser_prepare: {} — {}",
+        if prepared {
+            "endpoint available"
+        } else {
+            "no endpoint"
+        },
+        message
+    );
+    if let Some(pid) = pid {
+        summary.push_str(&format!(" pid={pid}"));
+    }
+    if let Some(window_id) = window_id {
+        summary.push_str(&format!(" window_id={window_id}"));
+    }
+    summary
+}
 
 fn isolated_session_lifecycle(
     session: &str,
@@ -4850,5 +4875,50 @@ mod tests {
             0,
             "session end must clean the store"
         );
+    }
+
+    #[test]
+    fn browser_prepare_summary_surfaces_pid_and_window_id_when_present() {
+        assert_eq!(
+            format_browser_prepare_summary(true, "Launched browser.", Some(4242), None),
+            "browser_prepare: endpoint available — Launched browser. pid=4242"
+        );
+        assert_eq!(
+            format_browser_prepare_summary(true, "Attached.", Some(4242), Some(99)),
+            "browser_prepare: endpoint available — Attached. pid=4242 window_id=99"
+        );
+        assert_eq!(
+            format_browser_prepare_summary(false, "Nothing changed.", None, None),
+            "browser_prepare: no endpoint — Nothing changed."
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_prepare_tool_surfaces_launched_pid_in_text_summary() {
+        let engine = launching_engine();
+        let (session, owner) = start_lifecycle_session(None);
+        let result = BrowserPrepareTool::new(engine)
+            .invoke(json!({
+                "allow_launch": true,
+                "profile": { "mode": "isolated_new" },
+                "session": session,
+                "_transport_session_id": owner
+            }))
+            .await;
+        assert_ne!(result.is_error, Some(true));
+        let pid = structured(&result)["prepared_pid"]
+            .as_i64()
+            .expect("prepared_pid");
+        let Content::Text { text, .. } = &result.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(
+            text.starts_with("browser_prepare: endpoint available — "),
+            "{text}"
+        );
+        assert!(text.contains(&format!("pid={pid}")), "{text}");
+        assert!(!text.contains("window_id="), "{text}");
+        crate::session::fire_session_end(&session);
     }
 }
