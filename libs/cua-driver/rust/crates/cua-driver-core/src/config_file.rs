@@ -43,3 +43,81 @@ pub fn write_config_key(key: &str, value: serde_json::Value) -> Result<(), Strin
     std::fs::write(&path, body).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+/// Format a concise text summary for `get_config` from its canonical structured
+/// payload so text-only MCP/CLI callers observe the active configuration
+/// without losing `structuredContent`.
+pub fn format_config_summary(config: &serde_json::Value) -> String {
+    let version = config["version"].as_str().unwrap_or("unknown");
+    let platform = config["platform"].as_str().unwrap_or("unknown");
+    let max_image_dimension = config["max_image_dimension"]
+        .as_u64()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let max_elements = config["get_window_state"]["max_elements"]
+        .as_u64()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let max_depth = config["get_window_state"]["max_depth"]
+        .as_u64()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let fast_path = config["fast_path"].as_str().unwrap_or("unknown");
+    let cursor_style = config["cursor"]["motion"]["style"]
+        .as_str()
+        .unwrap_or("unknown");
+    let cursor_timing = config["cursor"]["motion"]["timing"]
+        .as_str()
+        .unwrap_or("unknown");
+    let cursor_badges = config["cursor"]["badges"].as_str().unwrap_or("unknown");
+    let mut summary = format!(
+        "cua-driver-rs configuration ({platform} v{version}): max_image_dimension={max_image_dimension} get_window_state=({max_elements} elements, depth {max_depth}) fast_path={fast_path} cursor=(style={cursor_style}, timing={cursor_timing}, badges={cursor_badges})"
+    );
+    if let Some(enabled) = config["agent_cursor"]["enabled"].as_bool() {
+        summary.push_str(&format!(" agent_cursor_enabled={enabled}"));
+    }
+    summary.push('.');
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_config_summary;
+    use serde_json::json;
+
+    #[test]
+    fn config_summary_surfaces_key_fields_with_and_without_agent_cursor() {
+        let linux = json!({
+            "version": "0.70.5",
+            "platform": "linux",
+            "max_image_dimension": 1920,
+            "get_window_state": { "max_elements": 500, "max_depth": 12 },
+            "fast_path": "guard",
+            "cursor": {
+                "motion": { "style": "signature_arc", "timing": "steady" },
+                "badges": "minimal"
+            }
+        });
+        assert_eq!(
+            format_config_summary(&linux),
+            "cua-driver-rs configuration (linux v0.70.5): max_image_dimension=1920 get_window_state=(500 elements, depth 12) fast_path=guard cursor=(style=signature_arc, timing=steady, badges=minimal)."
+        );
+
+        let macos = json!({
+            "version": "0.70.5",
+            "platform": "macos",
+            "max_image_dimension": 0,
+            "agent_cursor": { "enabled": false },
+            "get_window_state": { "max_elements": 250, "max_depth": 25 },
+            "fast_path": "off",
+            "cursor": {
+                "motion": { "style": "direct", "timing": "fitts" },
+                "badges": "verbose"
+            }
+        });
+        assert_eq!(
+            format_config_summary(&macos),
+            "cua-driver-rs configuration (macos v0.70.5): max_image_dimension=0 get_window_state=(250 elements, depth 25) fast_path=off cursor=(style=direct, timing=fitts, badges=verbose) agent_cursor_enabled=false."
+        );
+    }
+}

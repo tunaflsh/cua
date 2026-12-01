@@ -366,9 +366,32 @@ impl Tool for ListSessionsTool {
             sessions: page,
             next_cursor: (end < sessions.len()).then(|| format!("o:{end}")),
         };
-        ToolResult::text(format!("{} visible session(s).", output.sessions.len()))
+        ToolResult::text(format_list_sessions_text(&output))
             .with_structured(serde_json::to_value(output).expect("list_sessions output serializes"))
     }
+}
+
+fn format_list_sessions_text(output: &ListSessionsOutput) -> String {
+    let mut lines = vec![format!("{} visible session(s).", output.sessions.len())];
+    for session in &output.sessions {
+        let label = session.session.as_deref().unwrap_or("implicit");
+        let state = match session.state {
+            SessionLifecycleState::Active => "active",
+            SessionLifecycleState::Ending => "ending",
+        };
+        lines.push(format!(
+            "- {label}: state={state} implicit={} cursor_visible={} recording_active={} idle={}s expires_in={}s",
+            session.implicit,
+            session.cursor_visible,
+            session.recording_active,
+            session.idle_seconds,
+            session.expires_in_seconds,
+        ));
+    }
+    if let Some(ref cursor) = output.next_cursor {
+        lines.push(format!("next_cursor={cursor}"));
+    }
+    lines.join("\n")
 }
 
 // ── end_session ───────────────────────────────────────────────────────────────
@@ -699,5 +722,82 @@ mod tests {
         assert_eq!(result_code(&stolen), Some("session_unavailable"));
 
         EndSessionTool.invoke(owned_args).await;
+    }
+
+    #[tokio::test]
+    async fn list_sessions_text_surfaces_visible_sessions_and_cursor() {
+        let owner = format!("list-text-owner-{}", std::process::id());
+        let named_id = format!("list-text-named-{}", std::process::id());
+        let implicit_id = format!("list-text-implicit-{}", std::process::id());
+
+        let empty = ListSessionsTool
+            .invoke(json!({"_transport_session_id": owner}))
+            .await;
+        let crate::protocol::Content::Text {
+            text: empty_text, ..
+        } = &empty.content[0]
+        else {
+            panic!("expected text content");
+        };
+        assert_eq!(empty_text, "0 visible session(s).");
+
+        let named_args = json!({
+            "session": named_id,
+            "_public_session_label": "alpha",
+            "_transport_session_id": owner,
+        });
+        let implicit_args = json!({
+            "_session_id": implicit_id,
+            "_transport_session_id": owner,
+        });
+        assert_ne!(
+            StartSessionTool.invoke(named_args.clone()).await.is_error,
+            Some(true)
+        );
+        assert_ne!(
+            StartSessionTool
+                .invoke(implicit_args.clone())
+                .await
+                .is_error,
+            Some(true)
+        );
+
+        let page1 = ListSessionsTool
+            .invoke(json!({"_transport_session_id": owner, "limit": 1}))
+            .await;
+        assert_ne!(page1.is_error, Some(true));
+        let crate::protocol::Content::Text {
+            text: page1_text, ..
+        } = &page1.content[0]
+        else {
+            panic!("expected text content");
+        };
+        assert!(
+            page1_text.starts_with("1 visible session(s).\n- "),
+            "{page1_text}"
+        );
+        assert!(page1_text.contains("state=active"), "{page1_text}");
+        assert!(page1_text.contains("next_cursor=o:1"), "{page1_text}");
+
+        let all = ListSessionsTool
+            .invoke(json!({"_transport_session_id": owner}))
+            .await;
+        let crate::protocol::Content::Text { text: all_text, .. } = &all.content[0] else {
+            panic!("expected text content");
+        };
+        assert!(all_text.starts_with("2 visible session(s)."), "{all_text}");
+        assert!(
+            all_text.contains("- alpha: state=active implicit=false"),
+            "{all_text}"
+        );
+        assert!(
+            all_text.contains("- implicit: state=active implicit=true"),
+            "{all_text}"
+        );
+        assert!(!all_text.contains("next_cursor="), "{all_text}");
+        assert!(!all_text.contains(&owner), "{all_text}");
+
+        EndSessionTool.invoke(named_args).await;
+        EndSessionTool.invoke(implicit_args).await;
     }
 }

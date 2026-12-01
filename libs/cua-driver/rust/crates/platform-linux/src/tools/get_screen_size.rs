@@ -52,8 +52,8 @@ impl Tool for GetScreenSizeTool {
                 return Ok((frame.width, frame.height, frame.scale, Some(monitors)));
             }
             if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
-                // niri reports logical output geometry and its fractional
-                // scale over attested IPC, for a single-output layout.
+                // niri reports logical output geometry and fractional scales
+                // over attested IPC.
                 let (frame, monitors) = crate::wayland::niri::screen_report()?;
                 return Ok((frame.width, frame.height, frame.scale, Some(monitors)));
             }
@@ -80,13 +80,14 @@ impl Tool for GetScreenSizeTool {
                 // on or off, so re-read it after any display change.
                 let describe = |m: &Value| {
                     let name = m["name"].as_str().unwrap_or("?");
+                    let scale = format_scale(m["scale"].as_f64().unwrap_or(1.0));
                     match (
                         m["powered"].as_bool(),
                         m["frame_x"].as_i64(),
                         m["frame_y"].as_i64(),
                     ) {
                         (Some(true), Some(x), Some(y)) => format!(
-                            "{name} {}x{} on, at ({x},{y}) in the desktop frame",
+                            "{name} {}x{} @ {scale}x on, at ({x},{y}) in the desktop frame",
                             m["width"], m["height"]
                         ),
                         _ => format!("{name} off (standby), not in the desktop frame"),
@@ -99,7 +100,7 @@ impl Tool for GetScreenSizeTool {
                     .map(describe)
                     .collect();
                 ToolResult::text(format!(
-                    "✅ Desktop frame: {w}x{h} points @ {scale}x, spanning every monitor that is on.\n{}",
+                    "✅ Desktop frame: {w}x{h} points, spanning every monitor that is on.\n{}",
                     lines.join("\n")
                 ))
                 .with_structured(json!({
@@ -114,5 +115,28 @@ impl Tool for GetScreenSizeTool {
             Ok(Err(e)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+fn format_scale(scale: f64) -> String {
+    let s = format!("{scale:.2}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_scale;
+
+    #[test]
+    fn format_scale_strips_trailing_zeros_and_rounds_two_decimals() {
+        assert_eq!(format_scale(1.0), "1");
+        assert_eq!(format_scale(1.25), "1.25");
+        assert_eq!(format_scale(1.5), "1.5");
+        assert_eq!(format_scale(2.0), "2");
+        assert_eq!(format_scale(8.0 / 3.0), "2.67");
     }
 }

@@ -327,6 +327,35 @@ impl SharedCursorSurface {
     }
 }
 
+/// Format a concise text summary for `get_agent_cursor_state` from its
+/// canonical structured payload so text-only MCP/CLI callers observe the key
+/// state without losing `structuredContent`.
+pub fn format_state_summary(state: &serde_json::Value) -> String {
+    let session = state["session"].as_str().unwrap_or("default");
+    let enabled = state["enabled"]
+        .as_bool()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let position = match (
+        state["position"]["x"].as_f64(),
+        state["position"]["y"].as_f64(),
+    ) {
+        (Some(x), Some(y)) => format!("({x}, {y})"),
+        _ => "null".into(),
+    };
+    let theme = state["theme"]["id"].as_str().unwrap_or("unknown");
+    let phase = state["visual_state"]["phase"].as_str().unwrap_or("unknown");
+    let style = state["motion"]["style"].as_str().unwrap_or("unknown");
+    let timing = state["motion"]["timing"].as_str().unwrap_or("unknown");
+    let badge = state["badge"]["show_session_label"]
+        .as_bool()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    format!(
+        "Agent cursor state for session '{session}': enabled={enabled} position={position} theme={theme} phase={phase} style={style} timing={timing} badge={badge}."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +523,37 @@ mod tests {
         assert_eq!(
             surface.on_command("run-a", after),
             SharedSurfaceAction::Draw { switched: false }
+        );
+    }
+
+    #[test]
+    fn state_summary_surfaces_position_theme_phase_motion_and_badge() {
+        let unmoved = serde_json::json!({
+            "session": "alpha",
+            "enabled": true,
+            "position": null,
+            "theme": { "id": "cua.default" },
+            "visual_state": { "phase": "loop" },
+            "motion": { "style": "signature_arc", "timing": "steady" },
+            "badge": { "show_session_label": true },
+        });
+        assert_eq!(
+            format_state_summary(&unmoved),
+            "Agent cursor state for session 'alpha': enabled=true position=null theme=cua.default phase=loop style=signature_arc timing=steady badge=true."
+        );
+
+        let moved = serde_json::json!({
+            "session": "beta",
+            "enabled": false,
+            "position": { "x": 120.5, "y": 240.0 },
+            "theme": { "id": "cua.midnight" },
+            "visual_state": { "phase": "gliding" },
+            "motion": { "style": "magnetic", "timing": "fitts" },
+            "badge": { "show_session_label": false },
+        });
+        assert_eq!(
+            format_state_summary(&moved),
+            "Agent cursor state for session 'beta': enabled=false position=(120.5, 240) theme=cua.midnight phase=gliding style=magnetic timing=fitts badge=false."
         );
     }
 }

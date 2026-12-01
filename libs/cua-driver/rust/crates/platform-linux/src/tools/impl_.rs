@@ -444,11 +444,12 @@ pub(crate) fn screenshot_scale(
         .snapshots
         .screenshot_scale(pid as i32, window_id, args)
         .map_err(|missing| {
-            // A tiled niri window never has a screenshot: say why instead of
-            // asking for the get_window_state read that cannot give one.
+            // A niri window niri cannot place never has a screenshot: say why
+            // instead of asking for the get_window_state read that cannot
+            // give one.
             window_id
                 .filter(|_| crate::wayland::is_wayland() && crate::wayland::niri::is_session())
-                .and_then(crate::wayland::niri::tiled_refusal)
+                .and_then(crate::wayland::niri::unplaced_refusal)
                 .map_or(missing, input_error_result)
         })
 }
@@ -2979,10 +2980,45 @@ fn popup_list(popups: &[crate::input::PopupWindow]) -> String {
         .join(", ")
 }
 
+/// Resolve a window-local pixel into:
+/// - the compositor-layout `AimedPoint` (Wayland only),
+/// - the layout / X11 screen point for the cursor overlay glide, and
+/// - the desktop-frame `screen_point` reported back to the caller.
+///
+/// Runs all compositor/X11 queries inside `spawn_blocking` so the async
+/// executor never blocks on IPC or D-Bus.
+pub(crate) async fn resolve_window_pixel_targets(
+    xid: u64,
+    x: f64,
+    y: f64,
+) -> Result<(Option<AimedPoint>, Option<(f64, f64)>, Option<(i32, i32)>), ToolResult> {
+    if crate::wayland::is_wayland() {
+        let (lx, ly) = (x.round() as i32, y.round() as i32);
+        return match tokio::task::spawn_blocking(move || {
+            crate::wayland::window_local_to_output_with_frame(xid, lx, ly)
+        })
+        .await
+        {
+            Ok(Ok((aimed, frame_point))) => {
+                let glide = Some((aimed.point.0 as f64, aimed.point.1 as f64));
+                Ok((Some(aimed), glide, Some(frame_point)))
+            }
+            Ok(Err(error)) => Err(input_error_result(error)),
+            Err(error) => Err(ToolResult::error(format!("Task error: {error}"))),
+        };
+    }
+    let glide = tokio::task::spawn_blocking(move || window_local_to_screen(xid, x, y))
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    let report = glide.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
+    Ok((None, glide, report))
+}
+
 /// Every pixel action reports the point it resolved, success or refusal, so
 /// a coordinate-frame mistake is visible: `window_point` is what the caller
-/// passed (window-local pixels after zoom / resize translation),
-/// `screen_point` is where that lands on the screen.
+/// passed (window-local pixels after zoom / resize translation), and
+/// `screen_point` is where that lands in the desktop frame.
 pub(crate) fn with_pixel_points(
     mut result: ToolResult,
     screen: Option<(i32, i32)>,
@@ -5224,7 +5260,9 @@ pub fn build_registry_with_provider(
         r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
     }
     crate::recording_hooks::install();
-    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+    if crate::wayland::is_wayland()
+        && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
+    {
         let recording_state = Arc::downgrade(&state);
         r.recording
             .set_pixel_point_fn(move |args, window_id, pid, mut x, mut y| {
@@ -5245,7 +5283,7 @@ pub fn build_registry_with_provider(
                         y *= ratio;
                     }
                 }
-                crate::recording_hooks::hyprland_pixel_recording_point(window_id, pid, x, y)
+                crate::recording_hooks::wayland_pixel_recording_point(window_id, pid, x, y)
             });
     }
     let cursor_outcome_reader = {

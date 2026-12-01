@@ -66,7 +66,7 @@ impl Tool for GetConfigTool {
             .or_else(|| self.state.cursor_registry.get("default"))
             .map(|s| s.config.enabled)
             .unwrap_or(true);
-        ToolResult::text("cua-driver-rs configuration").with_structured(serde_json::json!({
+        let structured = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             // Maintainer E2E builds set this at compile time so the
             // preflight can prove that the installed, TCC-authorized
@@ -85,6 +85,10 @@ impl Tool for GetConfigTool {
                 super::get_window_state::WALK_LIMITS,
             ),
             "fast_path": cua_driver_core::fast_path::wire::config_value(),
-        }))
+        });
+        ToolResult::text(cua_driver_core::config_file::format_config_summary(
+            &structured,
+        ))
+        .with_structured(structured)
     }
 }

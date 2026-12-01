@@ -88,6 +88,8 @@ struct DisplayMonitor {
     /// Name of the output this one mirrors, or `"none"`.
     #[serde(rename = "mirrorOf", default)]
     mirror_of: String,
+    #[serde(default)]
+    focused: bool,
 }
 
 fn powered_by_default() -> bool {
@@ -522,6 +524,30 @@ pub fn desktop_frame() -> Result<DesktopFrame> {
     desktop_frame_from_monitors(query("j/monitors")?)
 }
 
+/// Best enabled output name for single-output video recording: the focused
+/// powered monitor, or the first powered monitor in the layout.
+pub fn preferred_output_name() -> Option<String> {
+    let monitors: Vec<DisplayMonitor> = query("j/monitors").ok()?;
+    preferred_output_from_monitors(&monitors)
+}
+
+fn preferred_output_from_monitors(monitors: &[DisplayMonitor]) -> Option<String> {
+    let in_layout: Vec<&DisplayMonitor> = monitors
+        .iter()
+        .filter(|m| m.in_layout() && !m.name.trim().is_empty())
+        .collect();
+    let powered: Vec<&DisplayMonitor> = if in_layout.iter().any(|m| m.dpms_status) {
+        in_layout.into_iter().filter(|m| m.dpms_status).collect()
+    } else {
+        in_layout
+    };
+    powered
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| powered.first())
+        .map(|m| m.name.clone())
+}
+
 fn desktop_frame_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<DesktopFrame> {
     let in_layout: Vec<DisplayMonitor> = monitors
         .into_iter()
@@ -697,13 +723,11 @@ fn desktop_capture_plan_from_monitors(monitors: Vec<DisplayMonitor>) -> Result<D
 
 /// Compose `frame` from per-output captures (see [`composite_desktop_capture`]).
 pub fn compose_desktop_capture(frame: &DesktopFrame) -> Result<Vec<u8>> {
-    let canvas = compose_frame(frame, |output| {
+    let canvas = super::compose_frame(frame, |output| {
         let png = capture_output_png(&output.name)?;
         Ok(image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.to_rgba8())
     })?;
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(canvas).write_to(&mut encoded, image::ImageFormat::Png)?;
-    Ok(encoded.into_inner())
+    super::encode_rgba_png(canvas)
 }
 
 fn capture_output_png(name: &str) -> Result<Vec<u8>> {
@@ -719,43 +743,6 @@ fn capture_output_png(name: &str) -> Result<Vec<u8>> {
         );
     }
     Ok(out.stdout)
-}
-
-/// Place each output's capture at its logical rectangle inside the frame. A
-/// scaled output's capture is resized to its logical size, which must be a
-/// uniform scaling of the captured image.
-fn compose_frame(
-    frame: &DesktopFrame,
-    mut capture: impl FnMut(&FrameOutput) -> Result<image::RgbaImage>,
-) -> Result<image::RgbaImage> {
-    let mut canvas = image::RgbaImage::new(frame.width, frame.height);
-    for output in &frame.outputs {
-        let mut image = capture(output)?;
-        if (image.width(), image.height()) != (output.width, output.height) {
-            let scale_x = f64::from(image.width()) / f64::from(output.width);
-            let scale_y = f64::from(image.height()) / f64::from(output.height);
-            if (scale_x - scale_y).abs() > 0.01 {
-                bail!(
-                    "output {} captured at {}x{}, which does not scale uniformly to its {}x{} \
-                     logical size",
-                    output.name,
-                    image.width(),
-                    image.height(),
-                    output.width,
-                    output.height
-                );
-            }
-            image = image::imageops::resize(
-                &image,
-                output.width,
-                output.height,
-                image::imageops::FilterType::Lanczos3,
-            );
-        }
-        let (left, top) = frame.from_layout(output.x, output.y);
-        image::imageops::replace(&mut canvas, &image, i64::from(left), i64::from(top));
-    }
-    Ok(canvas)
 }
 
 /// wl_output transform of the single active output. Full-display screencopy
@@ -1909,7 +1896,7 @@ mod tests {
         let mut above = scaled_monitor(4, 4, 2.0);
         (above.name, above.y) = ("above".into(), -2);
         let frame = desktop_frame_from_monitors(vec![panel, above]).unwrap();
-        let canvas = compose_frame(&frame, |output| {
+        let canvas = super::super::compose_frame(&frame, |output| {
             Ok(match output.name.as_str() {
                 "above" => image::RgbaImage::from_pixel(4, 4, red),
                 _ => image::RgbaImage::from_pixel(2, 2, blue),
@@ -1924,7 +1911,8 @@ mod tests {
             assert_eq!(*canvas.get_pixel(x, 3), blue);
         }
 
-        let error = compose_frame(&frame, |_| Ok(image::RgbaImage::new(4, 2))).unwrap_err();
+        let error =
+            super::super::compose_frame(&frame, |_| Ok(image::RgbaImage::new(4, 2))).unwrap_err();
         assert!(
             error.to_string().contains("does not scale uniformly"),
             "{error}"
@@ -1989,5 +1977,36 @@ mod tests {
         // not hide windows on a special workspace.
         let with_id: Vec<Monitor> = serde_json::from_str(MONITORS_WITH_SPECIAL_ID).unwrap();
         assert_eq!(active_workspaces(with_id), HashSet::from([1, -99]));
+    }
+
+    #[test]
+    fn preferred_output_selects_focused_powered_output_and_skips_disabled_or_mirrors() {
+        let mut disabled = monitor_at("DP-1", 0, 0);
+        disabled.disabled = true;
+        disabled.focused = true;
+
+        let mut mirror = monitor_at("HDMI-A-1", 0, 0);
+        mirror.mirror_of = "DP-2".to_owned();
+        mirror.focused = true;
+
+        let mut standby = monitor_at("DP-2", 0, 0);
+        standby.dpms_status = false;
+        standby.focused = true;
+
+        let primary = monitor_at("DP-3", 1920, 0);
+        let mut focused = monitor_at("eDP-1", 3840, 0);
+        focused.focused = true;
+
+        assert_eq!(
+            preferred_output_from_monitors(&[disabled, mirror, standby, primary, focused]),
+            Some("eDP-1".to_owned())
+        );
+
+        let first = monitor_at("DP-2", 0, 0);
+        let second = monitor_at("DP-3", 1920, 0);
+        assert_eq!(
+            preferred_output_from_monitors(&[first, second]),
+            Some("DP-2".to_owned())
+        );
     }
 }

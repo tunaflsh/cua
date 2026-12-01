@@ -68,8 +68,8 @@ impl Tool for GetDesktopStateTool {
                 } else {
                     None
                 };
-            // niri: the single output's frame, read before the capture and
-            // compared after it.
+            // niri: the desktop frame spanning every output, read before the
+            // capture and compared after it.
             let niri_frame = (crate::wayland::is_wayland() && crate::wayland::niri::is_session())
                 .then(|| crate::wayland::niri::desktop_snapshot().map(|snapshot| snapshot.frame))
                 .transpose()?;
@@ -121,7 +121,13 @@ impl Tool for GetDesktopStateTool {
             let (png, shot_w, shot_h, scale_factor) =
                 normalize_desktop_capture_for_action_frame(native_png, screen_w, screen_h)?;
             // One number for one desktop: get_screen_size reports this too.
-            let scale_factor = logical_frame.map_or(scale_factor, |frame| frame.scale);
+            // A composed multi-output frame is at logical size, so the
+            // normalization ratio would report 1.0 even when an output is
+            // scaled; use the frame's largest output scale instead.
+            let scale_factor = niri_frame
+                .as_ref()
+                .or(logical_frame)
+                .map_or(scale_factor, |frame| frame.scale);
             // Opt-in long-edge cap: the full-size capture is the desktop
             // action frame; a capped image is mapped back at dispatch
             // (cua_driver_core::desktop_capture_scale) and by its capture_id.
@@ -162,7 +168,7 @@ impl Tool for GetDesktopStateTool {
                 frame.rebase_windows(&mut windows);
             } else if let Some(frame) = &niri_frame {
                 // niri window geometry is in layout coordinates; screenshot
-                // pixel (0, 0) is the single output's logical origin.
+                // pixel (0, 0) is the desktop frame's origin.
                 anyhow::ensure!(
                     crate::wayland::niri::desktop_snapshot()?.frame == *frame,
                     "the niri output layout changed during get_desktop_state; call it again"
@@ -267,16 +273,20 @@ impl Tool for GetDesktopStateTool {
                     ));
                     structured["distorted_outputs"] = json!(distorted.outputs);
                 }
+                let summary = format_desktop_summary(
+                    shot_w,
+                    shot_h,
+                    screen_w,
+                    screen_h,
+                    &frame_note,
+                    written.as_deref(),
+                    &capture_id,
+                    &window_lines,
+                );
                 if let Some(path) = written {
                     structured["screenshot_file_path"] = json!(path);
-                    content.push(cua_driver_core::protocol::Content::text(format!(
-                        "✅ Desktop screenshot {shot_w}x{shot_h} written to {path} (screen {screen_w}x{screen_h}{frame_note}){window_lines}"
-                    )));
-                } else {
-                    content.push(cua_driver_core::protocol::Content::text(format!(
-                        "✅ Desktop screenshot {shot_w}x{shot_h} (screen {screen_w}x{screen_h}{frame_note}){window_lines}"
-                    )));
                 }
+                content.push(cua_driver_core::protocol::Content::text(summary));
                 ToolResult {
                     content,
                     is_error: None,
@@ -288,6 +298,33 @@ impl Tool for GetDesktopStateTool {
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+/// Format the human-readable summary for `get_desktop_state` including the
+/// minted `capture_id` so text-only callers can bind follow-up actions.
+#[allow(clippy::too_many_arguments)]
+fn format_desktop_summary(
+    shot_w: u32,
+    shot_h: u32,
+    screen_w: u32,
+    screen_h: u32,
+    frame_note: &str,
+    written_path: Option<&str>,
+    capture_id: &str,
+    window_lines: &str,
+) -> String {
+    let mut summary = if let Some(path) = written_path {
+        format!(
+            "✅ Desktop screenshot {shot_w}x{shot_h} written to {path} (screen {screen_w}x{screen_h}{frame_note})"
+        )
+    } else {
+        format!(
+            "✅ Desktop screenshot {shot_w}x{shot_h} (screen {screen_w}x{screen_h}{frame_note})"
+        )
+    };
+    cua_driver_core::capture_runtime::append_capture_id_summary(&mut summary, Some(capture_id));
+    summary.push_str(window_lines);
+    summary
 }
 
 /// Text block naming every visible window with the `pid` / `window_id` pair
@@ -379,5 +416,38 @@ mod background_budget_tests {
         // A downsized desktop screenshot reports window rects in ITS pixels.
         let scaled = desktop_window_lines(&windows, 1.5);
         assert!(scaled.contains("1280x702 at (0,18)"), "{scaled}");
+    }
+
+    #[test]
+    fn desktop_summary_surfaces_capture_id_in_both_inline_and_file_modes() {
+        let inline = format_desktop_summary(
+            1280,
+            720,
+            1920,
+            1080,
+            "",
+            None,
+            "cap_desktop_1",
+            "\nVisible windows: none",
+        );
+        assert_eq!(
+            inline,
+            "✅ Desktop screenshot 1280x720 (screen 1920x1080) capture_id=cap_desktop_1\nVisible windows: none"
+        );
+
+        let file = format_desktop_summary(
+            1920,
+            1080,
+            1920,
+            1080,
+            "; note",
+            Some("/tmp/shot.png"),
+            "cap_desktop_2",
+            "",
+        );
+        assert_eq!(
+            file,
+            "✅ Desktop screenshot 1920x1080 written to /tmp/shot.png (screen 1920x1080; note) capture_id=cap_desktop_2"
+        );
     }
 }

@@ -419,30 +419,32 @@ impl Tool for GetAgentCursorStateTool {
         .into_iter()
         .flatten()
         .collect();
-        ToolResult::text(format!("Agent cursor state for session '{session}'.")).with_structured(
-            serde_json::json!({
-                "session": session,
-                "enabled": enabled,
-                "position": position,
-                "theme": {
-                    "id": theme_id,
-                    "version": version,
-                    "profile": profile,
-                    "reduced_motion": visual.reduced_motion,
-                    "fallback": fallback
-                },
-                "visual_state": {
-                    "requested_action": visual.requested_action,
-                    "resolved_action": visual.resolved_action,
-                    "modifiers": modifiers,
-                    "phase": visual.phase(),
-                    "frame": visual.frame(),
-                    "preempted_count": visual.preempted_count
-                },
-                "motion": motion.output_json(),
-                "badge": { "show_session_label": show_session_label }
-            }),
-        )
+        let structured = serde_json::json!({
+            "session": session,
+            "enabled": enabled,
+            "position": position,
+            "theme": {
+                "id": theme_id,
+                "version": version,
+                "profile": profile,
+                "reduced_motion": visual.reduced_motion,
+                "fallback": fallback
+            },
+            "visual_state": {
+                "requested_action": visual.requested_action,
+                "resolved_action": visual.resolved_action,
+                "modifiers": modifiers,
+                "phase": visual.phase(),
+                "frame": visual.frame(),
+                "preempted_count": visual.preempted_count
+            },
+            "motion": motion.output_json(),
+            "badge": { "show_session_label": show_session_label }
+        });
+        ToolResult::text(cua_driver_core::agent_cursor::format_state_summary(
+            &structured,
+        ))
+        .with_structured(structured)
     }
 }
 

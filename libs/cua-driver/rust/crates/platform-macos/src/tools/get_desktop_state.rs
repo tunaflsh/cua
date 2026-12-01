@@ -173,6 +173,10 @@ impl Tool for GetDesktopStateTool {
              (screen {screen_width}x{screen_height} pts @ {scale_factor}x)"
         );
         cursor_overlay::capture_exclusion::append_summary_note(&mut summary, &overlay_capture);
+        cua_driver_core::capture_runtime::append_capture_id_summary(
+            &mut summary,
+            Some(&capture_id),
+        );
         content.push(Content::text(summary));
 
         let mut structured = serde_json::json!({

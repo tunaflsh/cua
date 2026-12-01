@@ -20,8 +20,8 @@
 //!   telemetry state.
 //! - **Windows**: interactive desktop session detection (Session 0 warning),
 //!   UI Automation COM availability, top-level window enumeration count.
-//! - **Linux**: `DISPLAY` / `WAYLAND_DISPLAY` presence, X11 connection
-//!   reachability, AT-SPI bus availability hint.
+//! - **Linux**: `DISPLAY` / `WAYLAND_DISPLAY` presence, active X11 or
+//!   native Wayland connection reachability, AT-SPI bus availability hint.
 //! - **macOS**: existing legacy-cleanup steps (LaunchAgent plist + update
 //!   script), plus a hint to run `cua-driver diagnose` for a full
 //!   TCC / cdhash / install layout dump.
@@ -457,79 +457,143 @@ fn wait_for_child(
 }
 
 #[cfg(target_os = "linux")]
-fn append_platform_probes(report: &mut Report) {
+fn compositor_label(compositor: platform_linux::desktop::Compositor) -> &'static str {
+    use platform_linux::desktop::Compositor;
+    match compositor {
+        Compositor::Injected => "injected",
+        Compositor::Hyprland => "Hyprland",
+        Compositor::Niri => "niri",
+        Compositor::Other => "generic",
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn append_linux_probes(
+    report: &mut Report,
+    display: Option<&str>,
+    wayland: Option<&str>,
+    desktop: platform_linux::desktop::Desktop,
+    probe_wayland: impl FnOnce() -> Result<platform_linux::wayland::WaylandManagers, String>,
+    probe_x11_window_count: impl FnOnce() -> usize,
+    at_spi_env: Option<&str>,
+    probe_at_spi_gdbus: impl FnOnce() -> bool,
+) {
+    use platform_linux::desktop::{Desktop, ENABLE_WAYLAND_ENV};
+
     // Display server probe. Order matters: Wayland wins when both are set
     // (XWayland leaves DISPLAY pointing at the X server XWayland exposes,
-    // but the actual session is still Wayland).
-    let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
-    let wayland = std::env::var("WAYLAND_DISPLAY")
-        .ok()
-        .filter(|v| !v.is_empty());
-    match (display.as_deref(), wayland.as_deref()) {
+    // but the actual session is still Wayland). Guard on `wayland.is_some()`
+    // so an empty `WAYLAND_DISPLAY=""` is not treated as a live Wayland
+    // session even if `Desktop` saw the variable as present.
+    let active_wayland = if wayland.is_some() {
+        match desktop {
+            Desktop::Wayland(compositor) => Some(compositor),
+            Desktop::X11 | Desktop::XWayland(_) => None,
+        }
+    } else {
+        None
+    };
+
+    match (display, wayland) {
         (None, None) => report.push(
             Probe::warn(
                 "display server",
                 "neither DISPLAY nor WAYLAND_DISPLAY set — window-driving tools will fail",
             )
             .with_detail(
-                "run from an interactive desktop session (X11 / Wayland with XWayland) or set DISPLAY explicitly.",
+                "run from an interactive desktop session (X11 / Wayland) or set DISPLAY / WAYLAND_DISPLAY explicitly.",
             ),
         ),
         (Some(d), None) => report.push(Probe::ok(
             "display server",
             format!("X11 (DISPLAY={d})"),
         )),
+        (None, Some(w)) if active_wayland.is_some() => report.push(Probe::ok(
+            "display server",
+            format!("Wayland only (WAYLAND_DISPLAY={w}, DISPLAY unset; native Wayland backend active)"),
+        )),
         (None, Some(w)) => report.push(
             Probe::warn(
                 "display server",
                 format!("Wayland only (WAYLAND_DISPLAY={w}, DISPLAY unset)"),
             )
-            .with_detail(
-                "X11 window discovery and capture (list_windows, get_window_state) need XWayland — start your session with XWayland enabled.",
-            ),
+            .with_detail(format!(
+                "native Wayland backend is not enabled and DISPLAY is unset — set {ENABLE_WAYLAND_ENV}=1 for native Wayland, or start your session with XWayland enabled.",
+            )),
         ),
-        (Some(d), Some(w)) => report.push(Probe::ok(
-            "display server",
-            format!("Wayland+XWayland (WAYLAND_DISPLAY={w}, DISPLAY={d})"),
-        )),
+        (Some(d), Some(w)) => {
+            let suffix = if active_wayland.is_some() {
+                "; native Wayland backend active"
+            } else {
+                ""
+            };
+            report.push(Probe::ok(
+                "display server",
+                format!("Wayland+XWayland (WAYLAND_DISPLAY={w}, DISPLAY={d}{suffix})"),
+            ));
+        }
     }
 
-    // X11 window enumeration probe. An empty result could mean either an
-    // unreachable display or a healthy display with no top-level windows
-    // open — `list_windows` doesn't distinguish the two — so the warning
-    // hedges instead of asserting a connection failure.
-    match platform_linux::x11::list_windows(None) {
-        v if v.is_empty() => report.push(Probe::warn(
-            "X11 connection",
-            "no top-level windows returned (possible disconnected or inaccessible X11 display)",
-        )),
-        v => report.push(Probe::ok(
-            "X11 connection",
-            format!(
-                "connected, {} visible top-level window{}",
-                v.len(),
-                if v.len() == 1 { "" } else { "s" }
+    if let Some(compositor) = active_wayland {
+        // Native Wayland backend is active: verify compositor socket
+        // reachability and advertised globals instead of probing X11.
+        match probe_wayland() {
+            Ok(m) => report.push(Probe::ok(
+                "Wayland connection",
+                format!(
+                    "connected ({}; foreign-toplevel={}, screencopy={}, ext-image-copy={}, virtual-pointer={}, wl_shm={})",
+                    compositor_label(compositor),
+                    m.foreign_toplevel,
+                    m.screencopy,
+                    m.ext_image_copy_capture && m.ext_output_image_capture_source,
+                    m.virtual_pointer,
+                    m.wl_shm,
+                ),
+            )),
+            Err(e) => report.push(
+                Probe::warn(
+                    "Wayland connection",
+                    format!("could not connect to Wayland compositor: {e}"),
+                )
+                .with_detail(
+                    "verify WAYLAND_DISPLAY points to a running Wayland compositor socket, or start your session with XWayland enabled.",
+                ),
             ),
-        )),
+        }
+    } else if wayland.is_none() || display.is_some() {
+        // X11 window enumeration probe. Skip on Wayland-only sessions where
+        // DISPLAY is unset so we do not emit a false-positive X11 warning.
+        // An empty result could mean either an unreachable display or a
+        // healthy display with no top-level windows open — `list_windows`
+        // doesn't distinguish the two — so the warning hedges instead of
+        // asserting a connection failure.
+        match probe_x11_window_count() {
+            0 => report.push(Probe::warn(
+                "X11 connection",
+                "no top-level windows returned (possible disconnected or inaccessible X11 display)",
+            )),
+            count => report.push(Probe::ok(
+                "X11 connection",
+                format!(
+                    "connected, {count} visible top-level window{}",
+                    if count == 1 { "" } else { "s" }
+                ),
+            )),
+        }
     }
 
     // AT-SPI bus probe. We don't link D-Bus directly — instead, check for
     // the AT_SPI_BUS env var which the at-spi daemon advertises when
     // running, and fall back to checking gdbus's view of the
     // org.a11y.Bus name.
-    let at_spi_env = std::env::var("AT_SPI_BUS").ok().filter(|v| !v.is_empty());
     match at_spi_env {
         Some(addr) => report.push(Probe::ok(
             "AT-SPI",
             format!("bus address present (AT_SPI_BUS={addr})"),
         )),
         None => {
-            // Bounded wait — a hung session bus daemon would otherwise
-            // block `doctor` indefinitely. 3s is enough for a healthy
-            // gdbus introspect to complete (single round-trip on the
-            // session bus) and short enough that a stuck bus surfaces
-            // as a warning instead of looking like the binary froze.
-            let bus_ok = probe_at_spi_bus_via_gdbus(std::time::Duration::from_secs(3));
+            let bus_ok = probe_at_spi_gdbus();
             if bus_ok {
                 report.push(Probe::ok(
                     "AT-SPI",
@@ -545,6 +609,34 @@ fn append_platform_probes(report: &mut Report) {
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn append_platform_probes(report: &mut Report) {
+    let display = std::env::var("DISPLAY").ok().filter(|v| !v.is_empty());
+    let wayland = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let desktop = platform_linux::desktop::desktop().attested();
+    let at_spi_env = std::env::var("AT_SPI_BUS").ok().filter(|v| !v.is_empty());
+
+    append_linux_probes(
+        report,
+        display.as_deref(),
+        wayland.as_deref(),
+        desktop,
+        || platform_linux::wayland::probe_managers().map_err(|e| e.to_string()),
+        || platform_linux::x11::list_windows(None).len(),
+        at_spi_env.as_deref(),
+        || {
+            // Bounded wait — a hung session bus daemon would otherwise
+            // block `doctor` indefinitely. 3s is enough for a healthy
+            // gdbus introspect to complete (single round-trip on the
+            // session bus) and short enough that a stuck bus surfaces
+            // as a warning instead of looking like the binary froze.
+            probe_at_spi_bus_via_gdbus(std::time::Duration::from_secs(3))
+        },
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -853,5 +945,206 @@ mod tests {
         assert!(probe
             .message
             .contains("CoCreateInstance(CUIAutomation) failed"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_only_with_native_backend_reports_ready_without_x11_warning() {
+        use platform_linux::desktop::{Compositor, Desktop};
+        use platform_linux::wayland::WaylandManagers;
+
+        let mut report = Report::default();
+        append_linux_probes(
+            &mut report,
+            None,
+            Some("wayland-0"),
+            Desktop::Wayland(Compositor::Other),
+            || {
+                Ok(WaylandManagers {
+                    foreign_toplevel: true,
+                    screencopy: true,
+                    virtual_pointer: true,
+                    wl_shm: true,
+                    ext_image_copy_capture: false,
+                    ext_output_image_capture_source: false,
+                })
+            },
+            || panic!("X11 probe must not run on a Wayland-only native Wayland session"),
+            None,
+            || true,
+        );
+
+        let labels: Vec<_> = report.probes.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["display server", "Wayland connection", "AT-SPI"]);
+        assert_eq!(report.probes[0].status, Status::Ok);
+        assert!(report.probes[0]
+            .message
+            .contains("WAYLAND_DISPLAY=wayland-0"));
+        assert!(report.probes[0].message.contains("native Wayland"));
+        assert!(!report.probes[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("need XWayland"));
+        assert_eq!(report.probes[1].status, Status::Ok);
+        assert!(report.probes[1].message.contains("connected"));
+        assert!(report.probes[1].message.contains("foreign-toplevel=true"));
+        assert_eq!(report.probes[2].status, Status::Ok);
+        assert!(!report.has_errors());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_only_with_unreachable_compositor_warns_without_x11_probe() {
+        use platform_linux::desktop::{Compositor, Desktop};
+
+        let mut report = Report::default();
+        append_linux_probes(
+            &mut report,
+            None,
+            Some("wayland-99"),
+            Desktop::Wayland(Compositor::Niri),
+            || Err("No such file or directory".to_owned()),
+            || panic!("X11 probe must not run on a Wayland-only native Wayland session"),
+            Some("unix:path=/run/user/1000/at-spi/bus_0"),
+            || false,
+        );
+
+        let labels: Vec<_> = report.probes.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["display server", "Wayland connection", "AT-SPI"]);
+        assert_eq!(report.probes[0].status, Status::Ok);
+        assert_eq!(report.probes[1].status, Status::Warn);
+        assert!(report.probes[1]
+            .message
+            .contains("could not connect to Wayland compositor"));
+        assert_eq!(report.probes[2].status, Status::Ok);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_only_without_native_opt_in_warns_and_suppresses_x11_probe() {
+        use platform_linux::desktop::{Compositor, Desktop, ENABLE_WAYLAND_ENV};
+
+        let mut report = Report::default();
+        append_linux_probes(
+            &mut report,
+            None,
+            Some("wayland-0"),
+            Desktop::XWayland(Compositor::Other),
+            || panic!("Wayland probe must not run when native Wayland is not enabled"),
+            || panic!("X11 probe must not run when DISPLAY is unset on Wayland-only"),
+            None,
+            || true,
+        );
+
+        let labels: Vec<_> = report.probes.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["display server", "AT-SPI"]);
+        assert_eq!(report.probes[0].status, Status::Warn);
+        assert!(report.probes[0].message.contains("DISPLAY unset"));
+        assert!(report.probes[0]
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains(ENABLE_WAYLAND_ENV));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_plus_xwayland_selects_probe_for_active_backend() {
+        use platform_linux::desktop::{Compositor, Desktop};
+        use platform_linux::wayland::WaylandManagers;
+
+        let mut xwayland_report = Report::default();
+        append_linux_probes(
+            &mut xwayland_report,
+            Some(":0"),
+            Some("wayland-0"),
+            Desktop::XWayland(Compositor::Other),
+            || panic!("Wayland probe must not run when XWayland backend is active"),
+            || 2,
+            None,
+            || true,
+        );
+        let xw_labels: Vec<_> = xwayland_report
+            .probes
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(xw_labels, ["display server", "X11 connection", "AT-SPI"]);
+        assert_eq!(xwayland_report.probes[1].status, Status::Ok);
+        assert!(xwayland_report.probes[1]
+            .message
+            .contains("2 visible top-level windows"));
+
+        let mut native_report = Report::default();
+        append_linux_probes(
+            &mut native_report,
+            Some(":0"),
+            Some("wayland-0"),
+            Desktop::Wayland(Compositor::Hyprland),
+            || {
+                Ok(WaylandManagers {
+                    wl_shm: true,
+                    ..Default::default()
+                })
+            },
+            || panic!("X11 probe must not run when native Wayland backend is active"),
+            None,
+            || true,
+        );
+        let nw_labels: Vec<_> = native_report
+            .probes
+            .iter()
+            .map(|p| p.label.as_str())
+            .collect();
+        assert_eq!(
+            nw_labels,
+            ["display server", "Wayland connection", "AT-SPI"]
+        );
+        assert_eq!(native_report.probes[0].status, Status::Ok);
+        assert!(native_report.probes[0].message.contains("native Wayland"));
+        assert_eq!(native_report.probes[1].status, Status::Ok);
+        assert!(native_report.probes[1].message.contains("Hyprland"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_only_session_probes_x11_connection() {
+        use platform_linux::desktop::Desktop;
+
+        let mut ok_report = Report::default();
+        append_linux_probes(
+            &mut ok_report,
+            Some(":0"),
+            None,
+            Desktop::X11,
+            || panic!("Wayland probe must not run on X11"),
+            || 1,
+            None,
+            || true,
+        );
+        assert_eq!(ok_report.probes[0].status, Status::Ok);
+        assert_eq!(ok_report.probes[0].message, "X11 (DISPLAY=:0)");
+        assert_eq!(ok_report.probes[1].label, "X11 connection");
+        assert_eq!(ok_report.probes[1].status, Status::Ok);
+        assert!(ok_report.probes[1]
+            .message
+            .contains("1 visible top-level window"));
+
+        let mut warn_report = Report::default();
+        append_linux_probes(
+            &mut warn_report,
+            Some(":99"),
+            None,
+            Desktop::X11,
+            || panic!("Wayland probe must not run on X11"),
+            || 0,
+            None,
+            || false,
+        );
+        assert_eq!(warn_report.probes[1].label, "X11 connection");
+        assert_eq!(warn_report.probes[1].status, Status::Warn);
+        assert_eq!(warn_report.probes[2].label, "AT-SPI");
+        assert_eq!(warn_report.probes[2].status, Status::Warn);
     }
 }
