@@ -80,7 +80,7 @@ impl Tool for GetScreenSizeTool {
                 // on or off, so re-read it after any display change.
                 let describe = |m: &Value| {
                     let name = m["name"].as_str().unwrap_or("?");
-                    let scale = m["scale"].as_f64().unwrap_or(1.0);
+                    let scale = format_scale(m["scale"].as_f64().unwrap_or(1.0));
                     match (
                         m["powered"].as_bool(),
                         m["frame_x"].as_i64(),
@@ -115,5 +115,28 @@ impl Tool for GetScreenSizeTool {
             Ok(Err(e)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+fn format_scale(scale: f64) -> String {
+    let s = format!("{scale:.2}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_scale;
+
+    #[test]
+    fn format_scale_strips_trailing_zeros_and_rounds_two_decimals() {
+        assert_eq!(format_scale(1.0), "1");
+        assert_eq!(format_scale(1.25), "1.25");
+        assert_eq!(format_scale(1.5), "1.5");
+        assert_eq!(format_scale(2.0), "2");
+        assert_eq!(format_scale(8.0 / 3.0), "2.67");
     }
 }

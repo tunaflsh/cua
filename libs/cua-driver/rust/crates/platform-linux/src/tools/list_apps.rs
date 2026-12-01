@@ -57,7 +57,10 @@ impl Tool for ListAppsTool {
         let apps = tokio::task::spawn_blocking(|| -> Vec<serde_json::Value> {
             let procs = crate::proc_fs::list_processes();
             let installed = crate::installed_apps::list_installed_apps();
-            let windows = crate::wayland::list_windows_dispatch(None);
+            let mut windows = crate::wayland::list_windows_dispatch(None);
+            if crate::wayland::is_wayland() {
+                let _ = crate::wayland::rebase_windows_to_desktop_frame(&mut windows);
+            }
             build_app_entries(&procs, &installed, &windows)
         })
         .await
@@ -90,6 +93,22 @@ impl Tool for ListAppsTool {
         });
         ToolResult::text(lines.join("\n")).with_structured(structured)
     }
+}
+
+fn app_window_records(
+    windows: &[crate::x11::WindowInfo],
+    pid: Option<u32>,
+    app: Option<&crate::installed_apps::InstalledApp>,
+) -> Vec<Value> {
+    let Some(pid) = pid else {
+        return Vec::new();
+    };
+    windows
+        .iter()
+        .filter(|w| w.pid == Some(pid))
+        .filter(|w| app.is_none_or(|installed| installed.owns_window_class(&w.app_name)))
+        .map(window_record_json)
+        .collect()
 }
 
 /// Pick which of several `.desktop`-derived installed apps best matches a
@@ -221,12 +240,7 @@ fn build_app_entries(
                 None,
             ),
         };
-        let owned: Vec<Value> = windows
-            .iter()
-            .filter(|w| w.pid == Some(p.pid))
-            .filter(|w| merged.is_none_or(|idx| installed[idx].owns_window_class(&w.app_name)))
-            .map(window_record_json)
-            .collect();
+        let owned = app_window_records(windows, Some(p.pid), merged.map(|idx| &installed[idx]));
         out.push(json!({
             "pid":         p.pid,
             "bundle_id":   bundle_id,
@@ -247,12 +261,7 @@ fn build_app_entries(
         // `soffice.bin` showing Calc and Writer): each entry with a
         // window is running under its own id.
         let window_pid = by_window.get(&i).copied();
-        let owned: Vec<Value> = windows
-            .iter()
-            .filter(|w| w.pid.is_some() && w.pid == window_pid)
-            .filter(|w| app.owns_window_class(&w.app_name))
-            .map(window_record_json)
-            .collect();
+        let owned = app_window_records(windows, window_pid, Some(app));
         out.push(json!({
             "pid":         window_pid.unwrap_or(0),
             "bundle_id":   app.bundle_id.clone(),
@@ -270,8 +279,89 @@ fn build_app_entries(
 
 #[cfg(test)]
 mod tests {
-    use super::build_app_entries;
+    use super::{app_window_records, build_app_entries};
     use crate::installed_apps::InstalledApp;
+    use crate::wayland::hyprland::{DesktopFrame, FrameOutput};
+    use crate::x11::WindowInfo;
+    use serde_json::json;
+
+    #[test]
+    fn app_windows_rebase_into_desktop_frame_and_keep_zero_size_untouched() {
+        let frame = DesktopFrame {
+            x: 0,
+            y: -520,
+            width: 1920,
+            height: 1600,
+            scale: 1.0,
+            outputs: vec![
+                FrameOutput {
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: -520,
+                    width: 1920,
+                    height: 520,
+                },
+                FrameOutput {
+                    name: "DP-2".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+        };
+        let app = InstalledApp {
+            name: "Example".into(),
+            bundle_id: "org.example.App".into(),
+            launch_path: "/usr/bin/example".into(),
+            last_used: None,
+            startup_wm_class: Some("example".into()),
+        };
+        let mut windows = vec![
+            WindowInfo {
+                xid: 1,
+                pid: Some(77),
+                app_name: "example".into(),
+                title: "Placed".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            WindowInfo {
+                xid: 2,
+                pid: Some(77),
+                app_name: "example".into(),
+                title: "Hidden".into(),
+                is_on_screen: false,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+        ];
+
+        frame.rebase_windows(&mut windows);
+        let records = app_window_records(&windows, Some(77), Some(&app));
+
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0]["bounds"],
+            json!({ "x": 0, "y": 520, "width": 800, "height": 600 })
+        );
+        assert_eq!(
+            (&records[0]["x"], &records[0]["y"]),
+            (&json!(0), &json!(520))
+        );
+        assert_eq!(
+            records[1]["bounds"],
+            json!({ "x": 0, "y": 0, "width": 0, "height": 0 })
+        );
+        assert_eq!((&records[1]["x"], &records[1]["y"]), (&json!(0), &json!(0)));
+    }
 
     #[test]
     fn list_apps_excludes_kernel_threads_and_keeps_empty_cmdline_userspace_apps() {

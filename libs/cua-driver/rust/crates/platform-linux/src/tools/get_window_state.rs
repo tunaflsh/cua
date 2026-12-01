@@ -837,49 +837,11 @@ impl Tool for GetWindowStateTool {
         );
         let walk_timeout = std::time::Duration::from_millis(timeout_ms);
 
-        let process_is_live = crate::proc_fs::is_process_live(pid);
-        // Enumerate the pid's windows ONCE and reuse the result for both the
-        // window-ownership check (Wayland) and the additive window metadata
-        // below, instead of paying for the compositor/X11 enumeration twice.
-        // `window_meta` also names the surface + its on-screen rectangle on the
-        // capture-only path, where no AT-SPI tree identifies it.
-        let popup_meta = (!crate::wayland::is_wayland())
-            .then(|| crate::input::popup_window_info(xid))
-            .flatten();
-        let window_meta = crate::wayland::list_windows_dispatch(Some(pid))
-            .into_iter()
-            .find(|w| w.xid == xid)
-            .or_else(|| {
-                popup_meta.as_ref().map(|popup| crate::x11::WindowInfo {
-                    xid: popup.window,
-                    pid: popup.pid,
-                    app_name: String::new(),
-                    title: popup.title.clone(),
-                    is_on_screen: true,
-                    z_index: None,
-                    x: popup.x,
-                    y: popup.y,
-                    width: popup.width,
-                    height: popup.height,
-                })
-            });
-        let window_matches = if crate::wayland::is_wayland() {
-            window_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
-                || crate::wayland::window_was_listed_for_pid(pid, xid)
-        } else {
-            crate::x11::window_belongs_to_pid(xid, pid)
-                || crate::input::popup_window_info(xid)
-                    .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
-                // A cross-process dialog/plugin window transient-for one of
-                // pid's own windows (GIMP export dialogs, LibreOffice's
-                // Document Recovery) legitimately belongs to a different pid
-                // than the caller's target; accept it here too so the
-                // get_window_state(window_id=...) follow-up named in the
-                // dialogs[] overlay actually works.
-                || crate::x11::list_cross_pid_transient_windows(pid)
-                    .iter()
-                    .any(|w| w.xid == xid)
-        };
+        let (process_is_live, popup_meta, window_meta, window_matches) =
+            match tokio::task::spawn_blocking(move || resolve_window_target(pid, xid)).await {
+                Ok(resolved) => resolved,
+                Err(e) => return ToolResult::error(format!("Task error: {e}")),
+            };
         if !process_is_live || !window_matches {
             return ToolResult::error(format!(
                 "Window target pid {pid}, window_id {xid} is stale or no longer running; refresh list_windows."
@@ -1376,9 +1338,7 @@ impl Tool for GetWindowStateTool {
                     if !meta.title.is_empty() {
                         structured["window_title"] = json!(meta.title);
                     }
-                    structured["window_bounds"] = json!({
-                        "x": meta.x, "y": meta.y, "width": meta.width, "height": meta.height
-                    });
+                    structured["window_bounds"] = window_bounds_json(meta);
                 }
                 // Transient dialogs and popups of this pid that are open over
                 // the window, each with the call that targets it.
@@ -1446,6 +1406,75 @@ impl Tool for GetWindowStateTool {
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+fn resolve_window_target(
+    pid: u32,
+    xid: u64,
+) -> (
+    bool,
+    Option<crate::input::PopupWindow>,
+    Option<crate::x11::WindowInfo>,
+    bool,
+) {
+    let process_is_live = crate::proc_fs::is_process_live(pid);
+    // Enumerate the pid's windows ONCE and reuse the result for both the
+    // window-ownership check (Wayland) and the additive window metadata
+    // below, instead of paying for the compositor/X11 enumeration twice.
+    // `window_meta` also names the surface + its on-screen rectangle on the
+    // capture-only path, where no AT-SPI tree identifies it.
+    let popup_meta = (!crate::wayland::is_wayland())
+        .then(|| crate::input::popup_window_info(xid))
+        .flatten();
+    let mut window_meta = crate::wayland::list_windows_dispatch(Some(pid))
+        .into_iter()
+        .find(|w| w.xid == xid)
+        .or_else(|| {
+            popup_meta.as_ref().map(|popup| crate::x11::WindowInfo {
+                xid: popup.window,
+                pid: popup.pid,
+                app_name: String::new(),
+                title: popup.title.clone(),
+                is_on_screen: true,
+                z_index: None,
+                x: popup.x,
+                y: popup.y,
+                width: popup.width,
+                height: popup.height,
+            })
+        });
+    let window_matches = if crate::wayland::is_wayland() {
+        window_meta.as_ref().is_some_and(|w| w.pid == Some(pid))
+            || crate::wayland::window_was_listed_for_pid(pid, xid)
+    } else {
+        crate::x11::window_belongs_to_pid(xid, pid)
+            || crate::input::popup_window_info(xid)
+                .is_some_and(|popup| popup.pid.is_none_or(|owner| owner == pid))
+            // A cross-process dialog/plugin window transient-for one of
+            // pid's own windows (GIMP export dialogs, LibreOffice's
+            // Document Recovery) legitimately belongs to a different pid
+            // than the caller's target; accept it here too so the
+            // get_window_state(window_id=...) follow-up named in the
+            // dialogs[] overlay actually works.
+            || crate::x11::list_cross_pid_transient_windows(pid)
+                .iter()
+                .any(|w| w.xid == xid)
+    };
+    if crate::wayland::is_wayland() {
+        if let Some(meta) = window_meta.as_mut() {
+            let _ = crate::wayland::rebase_windows_to_desktop_frame(std::slice::from_mut(meta));
+        }
+    }
+    (process_is_live, popup_meta, window_meta, window_matches)
+}
+
+fn window_bounds_json(meta: &crate::x11::WindowInfo) -> Value {
+    json!({
+        "x": meta.x,
+        "y": meta.y,
+        "width": meta.width,
+        "height": meta.height,
+    })
 }
 
 /// One-line, model-facing explanation of a partial tree and what to do about
@@ -1557,6 +1586,76 @@ mod window_capture_dimension_tests {
         assert_eq!(
             tool.def().input_schema["properties"]["max_image_dimension"]["minimum"],
             0
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_bounds_rebase_tests {
+    use super::window_bounds_json;
+    use crate::wayland::hyprland::{DesktopFrame, FrameOutput};
+    use crate::x11::WindowInfo;
+    use serde_json::json;
+
+    #[test]
+    fn window_meta_rebases_into_raised_desktop_frame_and_keeps_zero_size_untouched() {
+        let frame = DesktopFrame {
+            x: 0,
+            y: -520,
+            width: 1920,
+            height: 1600,
+            scale: 1.0,
+            outputs: vec![
+                FrameOutput {
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: -520,
+                    width: 1920,
+                    height: 520,
+                },
+                FrameOutput {
+                    name: "DP-2".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+        };
+        let mut placed = WindowInfo {
+            xid: 11,
+            pid: Some(42),
+            app_name: "app".into(),
+            title: "Main".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        frame.rebase_windows(std::slice::from_mut(&mut placed));
+        assert_eq!(
+            window_bounds_json(&placed),
+            json!({ "x": 0, "y": 520, "width": 800, "height": 600 })
+        );
+
+        let mut hidden = WindowInfo {
+            xid: 12,
+            pid: Some(42),
+            app_name: "app".into(),
+            title: "Hidden".into(),
+            is_on_screen: false,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        frame.rebase_windows(std::slice::from_mut(&mut hidden));
+        assert_eq!(
+            window_bounds_json(&hidden),
+            json!({ "x": 0, "y": 0, "width": 0, "height": 0 })
         );
     }
 }

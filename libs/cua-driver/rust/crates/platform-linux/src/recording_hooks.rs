@@ -170,6 +170,22 @@ pub fn element_window_local_xy(
 }
 
 #[cfg(target_os = "linux")]
+fn compositor_desktop_frame() -> Option<crate::wayland::hyprland::DesktopFrame> {
+    if !crate::wayland::is_wayland() {
+        return None;
+    }
+    if crate::wayland::niri::is_session() {
+        return crate::wayland::niri::desktop_snapshot()
+            .ok()
+            .map(|snapshot| snapshot.frame);
+    }
+    if crate::wayland::hyprland::is_session() {
+        return crate::wayland::hyprland::desktop_frame().ok();
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn element_window_local_xy_blocking(
     window_id: u64,
     pid: i64,
@@ -179,14 +195,18 @@ fn element_window_local_xy_blocking(
     let (screen_x, screen_y, width, height) =
         crate::atspi::get_element_bounds_for_window(pid, window_id, element_index as usize).ok()?;
     let window = resolve_window_for_recording(pid, Some(window_id))?;
-    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
-        let (display_width, display_height, _) = crate::wayland::hyprland::screen_size().ok()?;
-        // This hook retains the whole output, not the window-local tool image.
-        return hyprland_recording_point(
+    if let Some(frame) = compositor_desktop_frame() {
+        // This hook retains the whole desktop frame, not the window-local tool image.
+        return desktop_frame_element_point(
+            &frame,
             (screen_x, screen_y, width, height),
             (window.x, window.y, window.width, window.height),
-            (display_width, display_height),
         );
+    }
+    if crate::wayland::is_wayland()
+        && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
+    {
+        return None;
     }
     Some((
         f64::from(screen_x) - f64::from(window.x) + f64::from(width) / 2.0,
@@ -195,7 +215,43 @@ fn element_window_local_xy_blocking(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn hyprland_recording_point(
+fn desktop_frame_element_point(
+    frame: &crate::wayland::hyprland::DesktopFrame,
+    element: (i32, i32, u32, u32),
+    window: (i32, i32, u32, u32),
+) -> Option<(f64, f64)> {
+    let (ex, ey) = frame.from_layout(element.0, element.1);
+    let (wx, wy) = frame.from_layout(window.0, window.1);
+    desktop_frame_recording_point(
+        (ex, ey, element.2, element.3),
+        (wx, wy, window.2, window.3),
+        (frame.width, frame.height),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_frame_pixel_point(
+    frame: &crate::wayland::hyprland::DesktopFrame,
+    window: Option<(i32, i32, u32, u32)>,
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    let (width, height) = (frame.width, frame.height);
+    match window {
+        Some((wx, wy, ww, wh)) => {
+            let (frame_x, frame_y) = frame.from_layout(wx, wy);
+            desktop_frame_output_point(
+                (f64::from(frame_x) + x, f64::from(frame_y) + y),
+                (frame_x, frame_y, ww, wh),
+                (width, height),
+            )
+        }
+        None => desktop_frame_output_point((x, y), (0, 0, width, height), (width, height)),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_frame_recording_point(
     element: (i32, i32, u32, u32),
     window: (i32, i32, u32, u32),
     display: (u32, u32),
@@ -206,11 +262,11 @@ fn hyprland_recording_point(
     }
     let cx = f64::from(x) + f64::from(width) / 2.0;
     let cy = f64::from(y) + f64::from(height) / 2.0;
-    hyprland_output_point((cx, cy), window, display)
+    desktop_frame_output_point((cx, cy), window, display)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn hyprland_output_point(
+fn desktop_frame_output_point(
     (cx, cy): (f64, f64),
     window: (i32, i32, u32, u32),
     display: (u32, u32),
@@ -225,7 +281,7 @@ fn hyprland_output_point(
 }
 
 #[cfg(target_os = "linux")]
-pub fn hyprland_pixel_recording_point(
+pub fn wayland_pixel_recording_point(
     window_id: Option<u64>,
     pid: Option<i64>,
     x: f64,
@@ -233,8 +289,7 @@ pub fn hyprland_pixel_recording_point(
 ) -> Option<(f64, f64)> {
     // The recorded image is the desktop frame. Window geometry is in layout
     // coordinates, so move a window point into the frame before placing it.
-    let frame = crate::wayland::hyprland::desktop_frame().ok()?;
-    let (width, height) = (frame.width, frame.height);
+    let frame = compositor_desktop_frame()?;
     match (window_id, pid) {
         (Some(window_id), Some(pid)) => {
             let pid = u32::try_from(pid).ok()?;
@@ -242,14 +297,14 @@ pub fn hyprland_pixel_recording_point(
             if window.pid != Some(pid) {
                 return None;
             }
-            let (frame_x, frame_y) = frame.from_layout(window.x, window.y);
-            hyprland_output_point(
-                (f64::from(frame_x) + x, f64::from(frame_y) + y),
-                (frame_x, frame_y, window.width, window.height),
-                (width, height),
+            desktop_frame_pixel_point(
+                &frame,
+                Some((window.x, window.y, window.width, window.height)),
+                x,
+                y,
             )
         }
-        (None, None) => hyprland_output_point((x, y), (0, 0, width, height), (width, height)),
+        (None, None) => desktop_frame_pixel_point(&frame, None, x, y),
         _ => None,
     }
 }
@@ -310,12 +365,42 @@ pub fn element_window_local_xy(
 
 #[cfg(test)]
 mod tests {
-    use super::{hyprland_output_point, hyprland_recording_point};
+    use super::{
+        desktop_frame_element_point, desktop_frame_output_point, desktop_frame_pixel_point,
+        desktop_frame_recording_point,
+    };
+    use crate::wayland::hyprland::{DesktopFrame, FrameOutput};
+
+    fn raised_multi_output_frame() -> DesktopFrame {
+        DesktopFrame {
+            x: 0,
+            y: -520,
+            width: 1920,
+            height: 1600,
+            scale: 1.0,
+            outputs: vec![
+                FrameOutput {
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: -520,
+                    width: 1920,
+                    height: 520,
+                },
+                FrameOutput {
+                    name: "DP-2".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+        }
+    }
 
     #[test]
     fn hyprland_marker_uses_retained_output_coordinates() {
         assert_eq!(
-            hyprland_recording_point((130, 250, 20, 30), (100, 200, 940, 780), (1920, 1080)),
+            desktop_frame_recording_point((130, 250, 20, 30), (100, 200, 940, 780), (1920, 1080)),
             Some((140.0, 265.0))
         );
     }
@@ -324,12 +409,12 @@ mod tests {
     fn hyprland_marker_does_not_invent_an_offscreen_point() {
         for element in [(10, 800, 20, 20), (-30, 10, 20, 20), (10, 10, 0, 20)] {
             assert_eq!(
-                hyprland_recording_point(element, (0, 0, 940, 780), (1920, 1080)),
+                desktop_frame_recording_point(element, (0, 0, 940, 780), (1920, 1080)),
                 None
             );
         }
         assert_eq!(
-            hyprland_recording_point((1900, 10, 80, 20), (1800, 0, 940, 780), (1920, 1080)),
+            desktop_frame_recording_point((1900, 10, 80, 20), (1800, 0, 940, 780), (1920, 1080)),
             None
         );
     }
@@ -337,14 +422,49 @@ mod tests {
     #[test]
     fn hyprland_pixel_marker_keeps_fractional_output_coordinates() {
         assert_eq!(
-            hyprland_output_point((130.5, 250.25), (100, 200, 940, 780), (1920, 1080)),
+            desktop_frame_output_point((130.5, 250.25), (100, 200, 940, 780), (1920, 1080)),
             Some((130.5, 250.25))
         );
         for point in [(f64::NAN, 200.0), (100.0, f64::INFINITY), (99.0, 200.0)] {
             assert_eq!(
-                hyprland_output_point(point, (100, 200, 940, 780), (1920, 1080)),
+                desktop_frame_output_point(point, (100, 200, 940, 780), (1920, 1080)),
                 None
             );
         }
+    }
+
+    #[test]
+    fn element_marker_maps_both_outputs_into_raised_desktop_frame() {
+        let frame = raised_multi_output_frame();
+        // Window + element on the raised upper output (y in -520..0).
+        assert_eq!(
+            desktop_frame_element_point(&frame, (130, -370, 20, 30), (100, -420, 800, 400)),
+            Some((140.0, 165.0))
+        );
+        // Window + element on the lower output (y in 0..1080).
+        assert_eq!(
+            desktop_frame_element_point(&frame, (130, 250, 20, 30), (100, 200, 940, 780)),
+            Some((140.0, 785.0))
+        );
+    }
+
+    #[test]
+    fn pixel_marker_maps_both_outputs_into_raised_desktop_frame() {
+        let frame = raised_multi_output_frame();
+        // Window-local click on the raised upper output.
+        assert_eq!(
+            desktop_frame_pixel_point(&frame, Some((100, -420, 800, 400)), 30.5, 50.25),
+            Some((130.5, 150.25))
+        );
+        // Window-local click on the lower output.
+        assert_eq!(
+            desktop_frame_pixel_point(&frame, Some((100, 200, 940, 780)), 30.5, 50.25),
+            Some((130.5, 770.25))
+        );
+        // Desktop-scope click already uses desktop-frame coordinates across the full span.
+        assert_eq!(
+            desktop_frame_pixel_point(&frame, None, 500.5, 1400.25),
+            Some((500.5, 1400.25))
+        );
     }
 }

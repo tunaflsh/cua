@@ -5260,7 +5260,9 @@ pub fn build_registry_with_provider(
         r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));
     }
     crate::recording_hooks::install();
-    if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
+    if crate::wayland::is_wayland()
+        && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
+    {
         let recording_state = Arc::downgrade(&state);
         r.recording
             .set_pixel_point_fn(move |args, window_id, pid, mut x, mut y| {
@@ -5281,7 +5283,7 @@ pub fn build_registry_with_provider(
                         y *= ratio;
                     }
                 }
-                crate::recording_hooks::hyprland_pixel_recording_point(window_id, pid, x, y)
+                crate::recording_hooks::wayland_pixel_recording_point(window_id, pid, x, y)
             });
     }
     let cursor_outcome_reader = {
