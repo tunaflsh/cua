@@ -699,12 +699,33 @@ fn cleanup_created_profile_as_browser(
     }
 }
 
+/// Desktop/launcher variables that an Electron or desktop-launched parent
+/// process (such as Antigravity, VS Code, or GNOME/GIO) sets for itself.
+/// Chromium reads `CHROME_DESKTOP` ahead of its own desktop name to publish
+/// its Wayland `app_id` and X11 desktop association, so leaving these set
+/// attributes the driver's isolated Chromium window to the parent app instead
+/// of `chromium`/`google-chrome`.
+#[cfg(target_os = "linux")]
+const INHERITED_LAUNCHER_ENV_VARS: [&str; 8] = [
+    "CHROME_DESKTOP",
+    "CHROME_WRAPPER",
+    "DESKTOP_STARTUP_ID",
+    "XDG_ACTIVATION_TOKEN",
+    "GIO_LAUNCHED_DESKTOP_FILE",
+    "GIO_LAUNCHED_DESKTOP_FILE_PID",
+    "BAMF_DESKTOP_FILE_HINT",
+    "ELECTRON_RUN_AS_NODE",
+];
+
 #[cfg(target_os = "linux")]
 fn configure_linux_isolated_browser_command(
     command: &mut Command,
     native_wayland: bool,
     sandbox: LinuxBrowserSandbox,
 ) {
+    for var in INHERITED_LAUNCHER_ENV_VARS {
+        command.env_remove(var);
+    }
     command.arg("--password-store=basic");
     if native_wayland {
         command.arg("--ozone-platform=wayland");
@@ -3181,5 +3202,23 @@ mod tests {
             ["--no-sandbox"]
         );
         assert!(flags(&[("CUA_DRIVER_BROWSER_NO_SECCOMP_SANDBOX", "0")]).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn isolated_launch_scrubs_inherited_desktop_identity_env_vars() {
+        let profile = Path::new("profile-under-test");
+        let command = isolated_browser_command("/usr/lib/chromium/chromium", profile, false);
+        let envs = command
+            .get_envs()
+            .map(|(key, value)| (key.to_string_lossy().into_owned(), value.is_some()))
+            .collect::<std::collections::HashMap<_, _>>();
+        for var in INHERITED_LAUNCHER_ENV_VARS {
+            assert_eq!(
+                envs.get(var),
+                Some(&false),
+                "{var} must be removed so isolated Chromium does not inherit parent app_id"
+            );
+        }
     }
 }
