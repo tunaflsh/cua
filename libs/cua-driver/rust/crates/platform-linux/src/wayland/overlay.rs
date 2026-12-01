@@ -220,9 +220,11 @@ pub async fn animate_and_wait(key: CursorKey, x: f64, y: f64) -> anyhow::Result<
     // Cancellation also destroys a pending callback while the owner thread is
     // stalled in a compositor roundtrip. A late event cannot authorize input.
     let _cancel_on_drop = CancelArrivalOnDrop(Arc::downgrade(&arrival));
+    let sync_key = key.clone();
     tx().ok_or_else(|| anyhow::anyhow!("Wayland overlay unavailable"))?
         .try_send(WlOverlayCmd::MoveAndWait { key, x, y, arrival })
         .map_err(|_| anyhow::anyhow!("Wayland overlay rejected arrival request"))?;
+    crate::overlay::sync_wayland_move_and_wait(&sync_key, x, y);
     wait_for_arrival(arrived, Duration::from_secs(10)).await
 }
 

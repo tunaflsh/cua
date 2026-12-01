@@ -269,3 +269,79 @@ fn canonical_cursor_def(name: &str) -> ToolDef {
         .unwrap_or_else(|| panic!("missing canonical cursor contract for {name}"));
     ToolDef::from_contract(&contract)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn set_agent_cursor_controls_update_get_agent_cursor_state() {
+        crate::overlay::init(cursor_overlay::CursorConfig::default());
+        let state = ToolState::new();
+        let session = "cursor-tools-state-sync";
+        state.cursor_registry.update_position(session, 2424.0, 63.0);
+
+        let set_enabled = SetAgentCursorEnabledV2Tool {
+            state: state.clone(),
+        };
+        let res = set_enabled
+            .invoke(json!({ "session": session, "enabled": false }))
+            .await;
+        assert_ne!(res.is_error, Some(true));
+
+        let set_motion = SetAgentCursorMotionV2Tool;
+        let res = set_motion
+            .invoke(json!({
+                "session": session,
+                "style": "spring_settle",
+                "timing": "relaxed"
+            }))
+            .await;
+        assert_ne!(res.is_error, Some(true));
+
+        // Partial motion update must preserve previously set style and timing.
+        let res = set_motion
+            .invoke(json!({
+                "session": session,
+                "arc_size": 0.75
+            }))
+            .await;
+        assert_ne!(res.is_error, Some(true));
+
+        let set_badge = SetAgentCursorBadgeTool;
+        let res = set_badge
+            .invoke(json!({ "session": session, "show_session_label": false }))
+            .await;
+        assert_ne!(res.is_error, Some(true));
+
+        let get_state = GetAgentCursorStateV2Tool {
+            state: state.clone(),
+        };
+        let state_res = get_state.invoke(json!({ "session": session })).await;
+        assert_ne!(state_res.is_error, Some(true));
+        let structured = state_res
+            .structured_content
+            .as_ref()
+            .expect("structured state");
+        assert_eq!(structured["enabled"], false);
+        assert_eq!(structured["position"]["x"], 2424.0);
+        assert_eq!(structured["position"]["y"], 63.0);
+        assert_eq!(structured["motion"]["style"], "spring_settle");
+        assert_eq!(structured["motion"]["timing"], "relaxed");
+        assert_eq!(structured["motion"]["arc_size"], 0.75);
+        assert_eq!(structured["badge"]["show_session_label"], false);
+
+        // An untouched session keeps its defaults.
+        let other_res = get_state
+            .invoke(json!({ "session": "cursor-tools-state-other" }))
+            .await;
+        let other = other_res
+            .structured_content
+            .as_ref()
+            .expect("other structured state");
+        assert_eq!(other["enabled"], true);
+        assert_eq!(other["motion"]["style"], "signature_arc");
+        assert_eq!(other["motion"]["timing"], "steady");
+        assert_eq!(other["badge"]["show_session_label"], true);
+    }
+}

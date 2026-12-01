@@ -430,6 +430,47 @@ pub fn send_command_for(key: CursorKey, cmd: OverlayCommand) {
     let _ = try_send_command_for(key, cmd);
 }
 
+fn is_state_sync_command(cmd: &OverlayCommand) -> bool {
+    matches!(
+        cmd,
+        OverlayCommand::SetEnabled(_)
+            | OverlayCommand::SetMotion(_)
+            | OverlayCommand::ApplyMotion(_)
+            | OverlayCommand::SetTheme { .. }
+            | OverlayCommand::SetSessionLabel(_)
+            | OverlayCommand::SetSessionLabelVisible(_)
+    )
+}
+
+/// Mirror `msg` into the in-process `RENDER` map so state queries
+/// (`is_enabled_for`, `current_motion_for`, `current_show_session_label_for`,
+/// `current_theme_state_for`) stay authoritative even when the X11 owner
+/// thread is not running (Wayland, XWayland, headless) or has not drained
+/// `CMD_TX` yet.
+fn apply_msg_to_render(msg: &OverlayMsg) {
+    let mut guard = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        apply_msg(map, msg.clone());
+    }
+}
+
+fn send_x11_and_maybe_sync_render(msg: &OverlayMsg, sync_when_live: bool) -> bool {
+    if x11_overlay_live() {
+        if sync_when_live {
+            let mut guard = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+            let queued = try_send_x11_message(CMD_TX.get(), msg.clone());
+            if queued {
+                if let Some(map) = guard.as_mut() {
+                    apply_msg(map, msg.clone());
+                }
+            }
+            return queued;
+        }
+        return try_send_x11_message(CMD_TX.get(), msg.clone());
+    }
+    try_send_x11_message(CMD_TX.get(), msg.clone())
+}
+
 /// Dispatch to exactly one Linux overlay backend. The result reports whether
 /// a renderer that fires `ARRIVAL_TX` accepted the command: the X11 owner or
 /// the native layer-shell overlay. The shell-helper backends publish no
@@ -439,6 +480,9 @@ fn try_send_command_for(key: CursorKey, cmd: OverlayCommand) -> bool {
         return false;
     }
     let msg = OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd });
+    if !x11_overlay_live() {
+        apply_msg_to_render(&msg);
+    }
     crate::routes::routes().dispatch(&msg)
 }
 
@@ -448,7 +492,11 @@ impl OverlayRoute {
     pub(crate) fn run(self, msg: &OverlayMsg) -> Outcome<bool> {
         match self {
             OverlayRoute::X11Owner => {
-                let x11_queued = try_send_x11_message(CMD_TX.get(), msg.clone());
+                let sync_when_live = matches!(
+                    msg,
+                    OverlayMsg::Cmd(command) if is_state_sync_command(&command.cmd)
+                );
+                let x11_queued = send_x11_and_maybe_sync_render(msg, sync_when_live);
                 if !x11_queued {
                     let key = match msg {
                         OverlayMsg::Cmd(command) => command.key.as_str(),
@@ -974,12 +1022,51 @@ const ARRIVAL_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(5
 /// Latched once an arrival wait expired; cleared by the next real arrival.
 static ARRIVAL_DEGRADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn send_x11_and_sync_lifecycle(msg: &OverlayMsg) {
+    let _ = send_x11_and_maybe_sync_render(msg, true);
+    if !x11_overlay_live() {
+        apply_msg_to_render(msg);
+    }
+}
+
+/// Mirror `wayland::overlay::animate_and_wait`'s implicit `SetEnabled(true)`
+/// and move into `RENDER` so state queries see clicks re-enabling the cursor.
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_wayland_move_and_wait(key: &str, x: f64, y: f64) {
+    if !draws_cursor(key) || x11_overlay_live() {
+        return;
+    }
+    let anchor = cursor_overlay::anchor_for_pointer(x, y, std::f64::consts::FRAC_PI_4);
+    let mut guard = RENDER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return;
+    };
+    apply_msg(
+        map,
+        OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: key.to_owned(),
+            cmd: OverlayCommand::SetEnabled(true),
+        }),
+    );
+    apply_msg(
+        map,
+        OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: key.to_owned(),
+            cmd: OverlayCommand::SnapTo {
+                x: anchor.0,
+                y: anchor.1,
+                heading_radians: Some(std::f64::consts::FRAC_PI_4),
+            },
+        }),
+    );
+}
+
 pub fn remove_cursor(key: CursorKey) {
     if key.is_empty() {
         return;
     }
     let msg = OverlayMsg::Remove(key.clone());
-    let _ = try_send_x11_message(CMD_TX.get(), msg.clone());
+    send_x11_and_sync_lifecycle(&msg);
     #[cfg(target_os = "linux")]
     if crate::wayland::is_wayland() {
         // The Wayland renderer drops the cursor without an arrival.
@@ -994,7 +1081,7 @@ pub fn revive_cursor(key: CursorKey) {
         return;
     }
     let msg = OverlayMsg::Revive(key);
-    let _ = try_send_x11_message(CMD_TX.get(), msg.clone());
+    send_x11_and_sync_lifecycle(&msg);
     #[cfg(target_os = "linux")]
     if crate::wayland::is_wayland() {
         crate::routes::routes().dispatch(&msg);
@@ -3801,6 +3888,69 @@ mod tests {
         assert!(!draws_cursor(""));
         set_input_origin(human, InputOrigin::Agent);
         assert!(draws_cursor(human));
+    }
+
+    #[test]
+    fn send_command_for_syncs_render_state_without_live_x11_thread() {
+        init(CursorConfig::default());
+        {
+            let mut guard = RENDER.lock().unwrap();
+            guard.get_or_insert_with(default_render_map);
+        }
+        let session = "overlay-state-sync-session";
+        let other = "overlay-state-sync-other";
+
+        assert!(is_enabled_for(session));
+        send_command_for(session.to_owned(), OverlayCommand::SetEnabled(false));
+        assert!(!is_enabled_for(session));
+        assert!(is_enabled_for(other));
+
+        let mut custom_motion = cursor_overlay::MotionConfig::default();
+        custom_motion.style = cursor_overlay::MotionStyle::SpringSettle;
+        custom_motion.timing = cursor_overlay::MotionTiming::Relaxed;
+        send_command_for(
+            session.to_owned(),
+            OverlayCommand::SetMotion(custom_motion.clone()),
+        );
+        assert_eq!(current_motion_for(session), custom_motion);
+        assert_eq!(
+            current_motion_for(other),
+            cursor_overlay::MotionConfig::default()
+        );
+
+        send_command_for(
+            session.to_owned(),
+            OverlayCommand::SetSessionLabelVisible(false),
+        );
+        assert!(!current_show_session_label_for(session));
+        assert!(current_show_session_label_for(other));
+
+        send_command_for(
+            session.to_owned(),
+            OverlayCommand::SetTheme {
+                theme_id: cursor_overlay::DEFAULT_THEME_ID.to_owned(),
+                reduced_motion: cursor_overlay::ReducedMotion::On,
+            },
+        );
+        let (_, _, _, _, visual) = current_theme_state_for(session).expect("theme state");
+        assert_eq!(visual.reduced_motion, cursor_overlay::ReducedMotion::On);
+
+        // Simulated Wayland click arrival re-enables and places the cursor.
+        sync_wayland_move_and_wait(session, 300.0, 200.0);
+        assert!(is_enabled_for(session));
+        assert!(current_position_for(session).is_some());
+
+        remove_cursor(session.to_owned());
+        assert!(current_position_for(session).is_none());
+        assert!(is_enabled_for(session)); // removed session falls back to default
+
+        // Commands sent while tombstoned must not resurrect the session.
+        send_command_for(session.to_owned(), OverlayCommand::SetEnabled(false));
+        assert!(is_enabled_for(session));
+
+        revive_cursor(session.to_owned());
+        send_command_for(session.to_owned(), OverlayCommand::SetEnabled(false));
+        assert!(!is_enabled_for(session));
     }
 
     #[cfg(target_os = "linux")]
