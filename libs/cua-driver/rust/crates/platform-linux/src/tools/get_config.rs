@@ -33,7 +33,7 @@ impl Tool for GetConfigTool {
     }
     async fn invoke(&self, _args: Value) -> ToolResult {
         let cfg = self.state.config.read().unwrap();
-        ToolResult::text("cua-driver-rs configuration").with_structured(json!({
+        let structured = json!({
             "version": env!("CARGO_PKG_VERSION"),
             "source_sha": option_env!("CUA_DRIVER_SOURCE_SHA"),
             "platform": "linux",
@@ -44,6 +44,46 @@ impl Tool for GetConfigTool {
                 super::get_window_state::WALK_LIMITS,
             ),
             "fast_path": cua_driver_core::fast_path::wire::config_value()
-        }))
+        });
+        ToolResult::text(cua_driver_core::config_file::format_config_summary(
+            &structured,
+        ))
+        .with_structured(structured)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cua_driver_core::protocol::Content;
+
+    #[tokio::test]
+    async fn get_config_text_surfaces_structured_fields() {
+        let state = ToolState::new();
+        let tool = GetConfigTool { state };
+        let result = tool.invoke(json!({})).await;
+        assert_ne!(result.is_error, Some(true));
+        let Content::Text { text, .. } = &result.content[0] else {
+            panic!("expected text content");
+        };
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("structured config payload");
+        let version = structured["version"].as_str().expect("version string");
+        let max_dim = structured["max_image_dimension"]
+            .as_u64()
+            .expect("max_image_dimension");
+        assert!(
+            text.starts_with(&format!("cua-driver-rs configuration (linux v{version}): ")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("max_image_dimension={max_dim}")),
+            "{text}"
+        );
+        assert!(text.contains("get_window_state=("), "{text}");
+        assert!(text.contains("fast_path="), "{text}");
+        assert!(text.contains("cursor=("), "{text}");
     }
 }

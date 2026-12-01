@@ -237,30 +237,32 @@ impl Tool for GetAgentCursorStateV2Tool {
             .get(&session)
             .and_then(|cursor| cursor.x.zip(cursor.y))
             .map(|(x, y)| json!({"x": x, "y": y}));
-        ToolResult::text(format!("Agent cursor state for session '{session}'.")).with_structured(
-            json!({
-                "session":session,
-                "enabled":enabled,
-                "position":position,
-                "theme":{
-                    "id":theme_id,
-                    "version":version,
-                    "profile":profile,
-                    "reduced_motion":visual.reduced_motion,
-                    "fallback":fallback
-                },
-                "visual_state":{
-                    "requested_action":visual.requested_action,
-                    "resolved_action":visual.resolved_action,
-                    "modifiers":modifiers,
-                    "phase":visual.phase(),
-                    "frame":visual.frame(),
-                    "preempted_count":visual.preempted_count
-                },
-                "motion":motion.output_json(),
-                "badge":{"show_session_label":show_session_label}
-            }),
-        )
+        let structured = json!({
+            "session":session,
+            "enabled":enabled,
+            "position":position,
+            "theme":{
+                "id":theme_id,
+                "version":version,
+                "profile":profile,
+                "reduced_motion":visual.reduced_motion,
+                "fallback":fallback
+            },
+            "visual_state":{
+                "requested_action":visual.requested_action,
+                "resolved_action":visual.resolved_action,
+                "modifiers":modifiers,
+                "phase":visual.phase(),
+                "frame":visual.frame(),
+                "preempted_count":visual.preempted_count
+            },
+            "motion":motion.output_json(),
+            "badge":{"show_session_label":show_session_label}
+        });
+        ToolResult::text(cua_driver_core::agent_cursor::format_state_summary(
+            &structured,
+        ))
+        .with_structured(structured)
     }
 }
 
@@ -268,4 +270,41 @@ fn canonical_cursor_def(name: &str) -> ToolDef {
     let contract = cua_driver_contract::tool_contract(name)
         .unwrap_or_else(|| panic!("missing canonical cursor contract for {name}"));
     ToolDef::from_contract(&contract)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cua_driver_core::protocol::Content;
+
+    #[tokio::test]
+    async fn get_agent_cursor_state_text_surfaces_structured_fields() {
+        let state = ToolState::new();
+        state
+            .cursor_registry
+            .update_position("linux-cursor-summary", 42.0, 84.0);
+        let tool = GetAgentCursorStateV2Tool { state };
+        let result = tool
+            .invoke(json!({ "session": "linux-cursor-summary" }))
+            .await;
+        assert_ne!(result.is_error, Some(true));
+        let Content::Text { text, .. } = &result.content[0] else {
+            panic!("expected text content");
+        };
+        let enabled = result
+            .structured_content
+            .as_ref()
+            .and_then(|s| s["enabled"].as_bool())
+            .expect("structured enabled bool");
+        assert!(
+            text.starts_with("Agent cursor state for session 'linux-cursor-summary': "),
+            "{text}"
+        );
+        assert!(text.contains(&format!("enabled={enabled}")), "{text}");
+        assert!(text.contains("position=(42, 84)"), "{text}");
+        assert!(text.contains("theme="), "{text}");
+        assert!(text.contains("phase="), "{text}");
+        assert!(text.contains("style="), "{text}");
+        assert!(text.contains("timing="), "{text}");
+    }
 }
