@@ -2781,3 +2781,43 @@ async fn browser_snapshot_exposes_static_text_tooltips() {
         );
     }
 }
+
+#[tokio::test]
+async fn browser_prepare_text_summary_lists_action_pid_and_next_hint() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let run = session("prepare-summary");
+    let result = Probe::new(Kind::Prepare, f.engine.clone())
+        .invoke(json!({
+            "session": run,
+            "allow_launch": true,
+            "profile": {"mode": "isolated_new"},
+        }))
+        .await;
+    let value = serde_json::to_value(&result).unwrap();
+    let text = value["content"][0]["text"].as_str().unwrap();
+    let pid = value["structuredContent"]["prepared_pid"].as_i64().unwrap();
+    assert!(text.starts_with("browser_prepare: "), "{text}");
+    assert!(
+        text.contains("- action: launched_isolated_browser"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("- pid: {pid}")), "{text}");
+    if let Some(target_id) = value["structuredContent"]["target_id"].as_str() {
+        assert!(
+            text.contains(&format!("- target_id: {target_id}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Next: browser_cdp(target_id=\"{target_id}\")")),
+            "{text}"
+        );
+    } else {
+        assert!(
+            text.contains(&format!(
+                "Next: list_windows(pid={pid}) -> get_browser_state"
+            )),
+            "{text}"
+        );
+    }
+    crate::session::end_session(&run);
+}

@@ -65,6 +65,60 @@ pub(crate) fn browser_not_prepared(refusal: &crate::browser::BrowserRefusal) -> 
     ToolResult::error(text).with_structured(facts)
 }
 
+/// Action-oriented Markdown summary for `browser_prepare`.
+pub(crate) fn browser_prepare_summary(
+    action: &str,
+    pid: Option<i64>,
+    window_id: Option<u64>,
+    target_id: Option<&str>,
+    message: &str,
+) -> String {
+    let mut lines = vec![
+        format!("browser_prepare: {message}"),
+        format!("- action: {action}"),
+    ];
+    if let Some(pid) = pid {
+        lines.push(format!("- pid: {pid}"));
+    }
+    if let Some(window_id) = window_id {
+        lines.push(format!("- window_id: {window_id}"));
+    }
+    if let Some(target_id) = target_id {
+        lines.push(format!("- target_id: {target_id}"));
+    }
+    let next = if let Some(target_id) = target_id {
+        format!("Next: browser_cdp(target_id=\"{target_id}\")")
+    } else if action == "launched_isolated_browser" {
+        match pid {
+            Some(pid) => format!("Next: list_windows(pid={pid}) -> get_browser_state"),
+            None => "Next: list_windows -> get_browser_state".to_owned(),
+        }
+    } else {
+        match pid {
+            Some(pid) => format!("Next: get_browser_state(pid={pid})"),
+            None => "Next: get_browser_state".to_owned(),
+        }
+    };
+    lines.push(next);
+    lines.join("\n")
+}
+
+/// Action-oriented Markdown summary for `get_agent_cursor_state`.
+fn format_agent_cursor_state_summary(
+    session: &str,
+    enabled: bool,
+    position: Option<(f64, f64)>,
+    show_session_label: bool,
+) -> String {
+    let pos = position.map_or_else(|| "null".to_owned(), |(x, y)| format!("({x}, {y})"));
+    format!(
+        "Agent cursor state for session '{session}'.\n\
+         - enabled: {enabled}\n\
+         - position: {pos}\n\
+         - show_session_label: {show_session_label}"
+    )
+}
+
 /// What a cursor control changed or found.
 pub(crate) fn cursor(answered: CursorAnswer) -> ToolResult {
     match answered {
@@ -94,7 +148,7 @@ pub(crate) fn cursor(answered: CursorAnswer) -> ToolResult {
                 "position": position.map(|(x, y)| json!({"x": x, "y": y})),
                 "badge": {"show_session_label": label},
             });
-            let text = format!("Agent cursor state for session '{session}'.");
+            let text = format_agent_cursor_state_summary(&session, enabled, position, label);
             answer(text, facts)
         }
     }
@@ -643,6 +697,42 @@ mod tests {
             noted(AgentOverlayCapture::not_excluded("no API")),
             "desktop screenshot; the Driver's agent cursor overlay may appear in this image (no API)"
         );
+    }
+
+    #[test]
+    fn action_oriented_summaries_preserve_prefixes_and_fields() {
+        let launched = browser_prepare_summary(
+            "launched_isolated_browser",
+            Some(48210),
+            None,
+            None,
+            "Launched a separate browser.",
+        );
+        assert!(launched.starts_with("browser_prepare: Launched a separate browser.\n"));
+        assert!(launched.contains("- action: launched_isolated_browser"));
+        assert!(launched.contains("- pid: 48210"));
+        assert!(launched.contains("Next: list_windows(pid=48210) -> get_browser_state"));
+
+        let bound = browser_prepare_summary(
+            "attached_existing_profile",
+            Some(77457),
+            Some(31),
+            Some("t-9"),
+            "Attached to the running browser.",
+        );
+        assert!(bound.contains("- window_id: 31"));
+        assert!(bound.contains("- target_id: t-9"));
+        assert!(bound.contains("Next: browser_cdp(target_id=\"t-9\")"));
+
+        let active =
+            format_agent_cursor_state_summary("checkout-flow", true, Some((922.0, 723.0)), true);
+        assert!(active.starts_with("Agent cursor state for session 'checkout-flow'.\n"));
+        assert!(active.contains("- enabled: true"));
+        assert!(active.contains("- position: (922, 723)"));
+        assert!(active.contains("- show_session_label: true"));
+
+        let idle = format_agent_cursor_state_summary("idle-s", false, None, false);
+        assert!(idle.contains("- position: null"));
     }
 }
 

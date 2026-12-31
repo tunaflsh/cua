@@ -414,7 +414,11 @@ impl BrowserEngine {
             "prepared_pid": pid,
             "side_effects": {"launched_browser":false, "created_profile":false},
         });
+        let mut prepared_pid = pid;
+        let (mut window_id, mut target_id) = (None, None);
         if let Some(window) = window {
+            window_id = Some(window.window_id);
+            target_id = Some(window.id.clone());
             result["window_id"] = json!(window.window_id);
             result["target_id"] = json!(window.id);
             result["tabs"] = json!(window.tabs);
@@ -424,6 +428,7 @@ impl BrowserEngine {
             created_profile,
         } = prepared
         {
+            prepared_pid = Some(pid);
             result["prepared_pid"] = json!(pid);
             result["side_effects"] =
                 json!({"launched_browser":true, "created_profile":created_profile});
@@ -439,7 +444,14 @@ impl BrowserEngine {
                 });
             }
         }
-        Ok(ToolResult::text(format!("browser_prepare: {message}")).with_structured(result))
+        let summary = crate::wire::browser_prepare_summary(
+            action,
+            prepared_pid,
+            window_id,
+            target_id.as_deref(),
+            &message,
+        );
+        Ok(ToolResult::text(summary).with_structured(result))
     }
 
     async fn cdp(

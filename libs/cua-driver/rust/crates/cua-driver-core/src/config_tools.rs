@@ -137,14 +137,49 @@ pub fn register(
     }
     registry.settings = Some(settings);
 }
+fn fmt_value(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+        None => "null".to_owned(),
+    }
+}
+
+fn format_config_summary(payload: &Value) -> String {
+    let gws = &payload["get_window_state"];
+    [
+        "Driver configuration".to_owned(),
+        format!("- version: {}", fmt_value(payload.get("version"))),
+        format!("- platform: {}", fmt_value(payload.get("platform"))),
+        format!(
+            "- max_image_dimension: {}",
+            fmt_value(payload.get("max_image_dimension"))
+        ),
+        format!(
+            "- get_window_state: max_elements={}, max_depth={}",
+            fmt_value(gws.get("max_elements")),
+            fmt_value(gws.get("max_depth"))
+        ),
+        format!(
+            "- cursor.badges: {}",
+            fmt_value(payload.get("cursor").and_then(|c| c.get("badges")))
+        ),
+        format!(
+            "- agent_cursor.enabled: {}",
+            fmt_value(payload.get("agent_cursor").and_then(|c| c.get("enabled")))
+        ),
+    ]
+    .join("\n")
+}
+
 impl Settings {
     pub(crate) fn invoke(&self, args: &Value, read_only: bool, id: Option<&str>) -> ToolResult {
         let session = self.sessions.as_deref().zip(id);
-        let message = if read_only {
-            "Driver configuration".to_owned()
+        let update_message = if read_only {
+            None
         } else {
             match self.update(args, session) {
-                Ok(message) => message,
+                Ok(message) => Some(message),
                 Err(error) => return ToolResult::error(error),
             }
         };
@@ -161,12 +196,15 @@ impl Settings {
             "image": image_defaults::config_json(),
             "get_window_state": walk_defaults::config_json(self.limits),
         });
-        if read_only {
+        let message = if read_only {
             payload["schema_version"] = json!(1);
             payload["source_sha"] = json!(option_env!("CUA_DRIVER_SOURCE_SHA"));
             payload["agent_cursor"] = json!({"enabled": (self.enabled)(args)});
             payload["cursor"] = self.cursor.saved();
-        }
+            format_config_summary(&payload)
+        } else {
+            update_message.expect("update_message set for write path")
+        };
         ToolResult::text(message).with_structured(payload)
     }
 
@@ -246,5 +284,28 @@ mod tests {
         registry.clear(id);
         registry.set(id, 800);
         assert_eq!(dimension(Some(id)), 1366);
+    }
+
+    #[test]
+    fn config_summary_formats_header_and_compact_bullets() {
+        let payload = json!({
+            "version": "0.91.0",
+            "platform": "linux",
+            "max_image_dimension": 1568,
+            "get_window_state": {"max_elements": 250, "max_depth": 12},
+            "cursor": {"badges": "minimal"},
+            "agent_cursor": {"enabled": true},
+        });
+        let text = format_config_summary(&payload);
+        assert_eq!(
+            text,
+            "Driver configuration\n\
+             - version: 0.91.0\n\
+             - platform: linux\n\
+             - max_image_dimension: 1568\n\
+             - get_window_state: max_elements=250, max_depth=12\n\
+             - cursor.badges: minimal\n\
+             - agent_cursor.enabled: true"
+        );
     }
 }
