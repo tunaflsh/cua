@@ -180,6 +180,12 @@ pub(super) trait WaylandCompositor: Sync {
 
     // ── Layout ───────────────────────────────────────────────────────────
 
+    /// Preferred enabled output name for single-output recording: focused,
+    /// else primary or active, else the first enabled output.
+    fn preferred_output(&self) -> Option<String> {
+        None
+    }
+
     /// The desktop frame and the pointer layout from one snapshot.
     fn desktop_snapshot(&self) -> Result<DesktopSnapshot> {
         anyhow::bail!("this compositor reports no desktop layout")
@@ -233,6 +239,12 @@ pub(super) trait WaylandCompositor: Sync {
 
     /// Layout point of window-local `(x, y)`; `None` aims at the centre.
     fn aim(&self, _id: u64, _local: Option<(i32, i32)>) -> Outcome<AimedPoint> {
+        Outcome::NotApplicable
+    }
+
+    /// Layout point and desktop-frame point of window-local `(x, y)` from one
+    /// compositor snapshot when the adapter exposes both.
+    fn aim_with_frame(&self, _id: u64, _local: (i32, i32)) -> Outcome<(AimedPoint, (i32, i32))> {
         Outcome::NotApplicable
     }
 
@@ -528,6 +540,11 @@ pub(crate) fn page_detents() -> usize {
 
 pub(crate) fn pointer_probe() -> Option<&'static dyn PointerProbe> {
     owner()?.pointer_probe()
+}
+
+/// Preferred enabled output name from the session's owning compositor, if any.
+pub(crate) fn preferred_output() -> Option<String> {
+    owner()?.preferred_output()
 }
 
 /// See [`WaylandCompositor::records_desktop`].

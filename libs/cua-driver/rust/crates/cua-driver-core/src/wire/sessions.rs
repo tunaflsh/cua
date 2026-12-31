@@ -17,6 +17,49 @@ use cua_driver_contract::{
 };
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
+struct SessionSummaryRow<'a> {
+    label: Option<&'a str>,
+    state: &'a str,
+    implicit: bool,
+    cursor_visible: bool,
+    recording_active: bool,
+    idle_secs: u64,
+    expires_in_secs: u64,
+}
+
+fn format_list_sessions_summary(
+    rows: &[SessionSummaryRow<'_>],
+    next_cursor: Option<&str>,
+) -> String {
+    let mut lines = vec![format!("{} visible session(s).", rows.len())];
+    if !rows.is_empty() {
+        lines.push(
+            "| label | state | implicit | cursor | recording | idle_s | expires_in_s |".to_owned(),
+        );
+        lines.push("| --- | --- | --- | --- | --- | --- | --- |".to_owned());
+        for row in rows {
+            let label = row
+                .label
+                .filter(|l| !l.is_empty())
+                .map(|l| l.replace('|', "\\|").replace(['\r', '\n'], " "))
+                .unwrap_or_else(|| "-".to_owned());
+            lines.push(format!(
+                "| {label} | {} | {} | {} | {} | {} | {} |",
+                row.state,
+                row.implicit,
+                row.cursor_visible,
+                row.recording_active,
+                row.idle_secs,
+                row.expires_in_secs
+            ));
+        }
+    }
+    if let Some(cursor) = next_cursor {
+        lines.push(format!("Next: list_sessions(cursor=\"{cursor}\")"));
+    }
+    lines.join("\n")
+}
+
 fn lifecycle_output(snapshot: crate::session::LifecycleSessionSnapshot) -> SessionOutput {
     let cursor_visible = crate::session::cursor_visible(&snapshot.runtime_id);
     let recording_active = crate::session::recording_active(&snapshot.runtime_id);
@@ -352,8 +395,24 @@ impl Wire {
                 .collect(),
             next_cursor,
         };
-        ToolResult::text(format!("{} visible session(s).", out.sessions.len()))
-            .with_structured(json!(out))
+        let rows: Vec<_> = out
+            .sessions
+            .iter()
+            .map(|s| SessionSummaryRow {
+                label: s.session.as_deref(),
+                state: match s.state {
+                    SessionLifecycleState::Active => "active",
+                    SessionLifecycleState::Ending => "ending",
+                },
+                implicit: s.implicit,
+                cursor_visible: s.cursor_visible,
+                recording_active: s.recording_active,
+                idle_secs: s.idle_seconds,
+                expires_in_secs: s.expires_in_seconds,
+            })
+            .collect();
+        let summary = format_list_sessions_summary(&rows, out.next_cursor.as_deref());
+        ToolResult::text(summary).with_structured(json!(out))
     }
     pub fn sweep(&self, ttl: Duration) -> Vec<String> {
         let mut ended = vec![];
@@ -472,5 +531,43 @@ impl BoundSession {
 impl Drop for BoundSession {
     fn drop(&mut self) {
         self.revoke()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_sessions_summary_renders_pipe_table_and_next_cursor() {
+        let rows = [
+            SessionSummaryRow {
+                label: None,
+                state: "active",
+                implicit: true,
+                cursor_visible: false,
+                recording_active: false,
+                idle_secs: 12,
+                expires_in_secs: 288,
+            },
+            SessionSummaryRow {
+                label: Some("checkout|flow"),
+                state: "ending",
+                implicit: false,
+                cursor_visible: true,
+                recording_active: true,
+                idle_secs: 3,
+                expires_in_secs: 597,
+            },
+        ];
+        let text = format_list_sessions_summary(&rows, Some("o:2"));
+        assert!(text.starts_with("2 visible session(s).\n| label | state |"));
+        assert!(text.contains("| - | active | true | false | false | 12 | 288 |"));
+        assert!(text.contains("| checkout\\|flow | ending | false | true | true | 3 | 597 |"));
+        assert!(text.ends_with("Next: list_sessions(cursor=\"o:2\")"));
+        assert_eq!(
+            format_list_sessions_summary(&[], None),
+            "0 visible session(s)."
+        );
     }
 }

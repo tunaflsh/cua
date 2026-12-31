@@ -121,6 +121,10 @@ impl WaylandCompositor for Adapter {
             .into()
     }
 
+    fn preferred_output(&self) -> Option<String> {
+        preferred_output_name()
+    }
+
     fn desktop_snapshot(&self) -> Result<DesktopSnapshot> {
         desktop_snapshot()
     }
@@ -157,6 +161,10 @@ impl WaylandCompositor for Adapter {
             },
         };
         aim(id, x, y).into()
+    }
+
+    fn aim_with_frame(&self, id: u64, (x, y): (i32, i32)) -> Outcome<(AimedPoint, (i32, i32))> {
+        aim_with_frame_point(id, x, y).into()
     }
 
     /// The pointer gate focuses the window once the action is admitted.
